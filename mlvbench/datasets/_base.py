@@ -178,7 +178,7 @@ class DataModule:
                 num_workers=num_workers,
                 persistent_workers=num_workers > 0,
             )
-            dataloader = _to_device(dataloader, device=device)
+            dataloader = _ToDevice(dataloader, device=device)
 
         if repeat:
             return _repeat(dataloader)
@@ -186,16 +186,32 @@ class DataModule:
             return dataloader
 
 
-def _to_device(dataloader: Iterable, device: torch.device) -> Iterable:
-    """Move all tensors in the batches to the given device."""
-    for batch in dataloader:
-        batch_on_device = {}
-        for key, value in batch.items():
-            if isinstance(value, torch.Tensor):
-                batch_on_device[key] = value.to(device, non_blocking=True)
-            else:
-                batch_on_device[key] = value
-        yield batch_on_device
+class _ToDevice:
+    """Wrap a data loader to move all tensors in the batches to the given device.
+
+    Unlike a generator, this wrapper can be iterated multiple times (required by
+    `_repeat`) and supports `len()` if the wrapped data loader does.
+    """
+
+    def __init__(self, dataloader: Iterable, device: torch.device):
+        """Initialize the wrapper."""
+        self.dataloader = dataloader
+        self.device = device
+
+    def __len__(self) -> int:
+        """Return the number of batches of the wrapped data loader."""
+        return len(self.dataloader)
+
+    def __iter__(self) -> Generator[dict, None, None]:
+        """Yield the batches with all tensors moved to the device."""
+        for batch in self.dataloader:
+            batch_on_device = {}
+            for key, value in batch.items():
+                if isinstance(value, torch.Tensor):
+                    batch_on_device[key] = value.to(self.device, non_blocking=True)
+                else:
+                    batch_on_device[key] = value
+            yield batch_on_device
 
 
 def _repeat(dataloader: Iterable) -> Iterable:
