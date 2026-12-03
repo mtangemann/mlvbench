@@ -87,11 +87,21 @@ def run_model(config: Config, output_path: Path) -> None:
     probe_path.mkdir(parents=True, exist_ok=True)
     save_metadata(probe_path, asdict(config))
 
-    data_module = _DATA_MODULES[config.condition]()
+    model = build_model(
+        config.model,
+        pretrained=config.pretrained,
+        seed=config.model_seed,
+        precision=config.precision,
+        compile=True,
+    )
+    save_model_info(output_path, model)
+
+    data_module = _build_data_module(config.condition, model)
     trainer = ProbeTrainer(
+        train_dataset=data_module.train_dataset(),
+        val_dataset=data_module.val_dataset(),
         task="binary_segmentation",
         probe="linear",
-        data_module=data_module,
         batch_size=config.batch_size,
         optimizer="adamw",
         lr=config.lr,
@@ -102,39 +112,21 @@ def run_model(config: Config, output_path: Path) -> None:
         effective_batch_size=config.effective_batch_size,
         num_workers=config.num_workers,
     )
-    model = build_model(
-        config.model,
-        pretrained=config.pretrained,
-        seed=config.model_seed,
-        precision=config.precision,
-        compile=True,
-    )
-    save_model_info(output_path, model)
     layers = resolve_layers(model.layer_names, config.layers)
     throughput = trainer.fit(model, layers=layers)
     model.save(probe_path / "model.pt")
     with open(probe_path / "throughput.json", "w") as file:
         json.dump(throughput, file)
 
-    # The data module is configured, prepared and set up by `fit`, so we can build data
-    # loaders from it here.
-    dataloader_kwargs = {
-        "batch_size": config.batch_size,
-        "num_workers": config.num_workers,
-        "device": model.device,
-    }
-
     LOGGER.info(f"Evaluating '{config.condition}/val' ....")
-    val_loader = data_module.val_dataloader(**dataloader_kwargs)
-    trainer.evaluate(model, val_loader, probe_path, config.save_predictions)
+    trainer.evaluate(
+        model, data_module.val_dataset(), probe_path, config.save_predictions
+    )
 
     for condition in _DATA_MODULES.keys():
         # configure, prepare_data and setup are cheap when the data is prepared, so we
         # keep the code simple and recreate the training data module.
-        data_module = _DATA_MODULES[condition]()
-        data_module.configure(model)
-        data_module.prepare_data()
-        data_module.setup()
+        data_module = _build_data_module(condition, model)
 
         test_subsets = [
             subset for subset in data_module.subsets() if subset.startswith("test")
@@ -143,11 +135,11 @@ def run_model(config: Config, output_path: Path) -> None:
             LOGGER.info(f"Evaluating '{condition}/{subset}' ....")
             subset_path = output_path / "evaluations" / f"{condition}_{subset}"
             subset_path.mkdir(parents=True, exist_ok=True)
-            test_loader = data_module.test_dataloader(
-                subset=subset, **dataloader_kwargs
-            )
             trainer.evaluate(
-                model, test_loader, subset_path, config.save_predictions
+                model,
+                data_module.test_dataset(subset),
+                subset_path,
+                config.save_predictions,
             )
 
     LOGGER.info("Done.")

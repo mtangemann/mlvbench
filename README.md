@@ -54,14 +54,17 @@ features.cls("block.11")                    # CLS token
 
 # --- Probe Fitting ---
 
-data_module = MyDataModule(...)
+train_dataset = ...  # Any torch Dataset yielding dicts with "image" and targets
+val_dataset = ...
+test_dataset = ...
 
 trainer = ProbeTrainer(
-    task: "binary_segmentation",
-    probe: "linear",
-    data_module: data_module,
-    batch_size: 256,
-    max_steps: 1000,
+    train_dataset=train_dataset,
+    val_dataset=val_dataset,
+    task="binary_segmentation",
+    probe="linear",
+    batch_size=256,
+    max_steps=1000,
 )
 trainer.fit(model)
 
@@ -71,8 +74,7 @@ for probe in model.probes:
     print(probe.layer)
 
 # Evaluate probes
-test_loader = data_module.test_loader(batch_size=256)
-trainer.evaluate(model, test_loader, "output/example/evaluation")
+trainer.evaluate(model, test_dataset, "output/example/evaluation")
 ```
 
 Have a look at the [API documentation](https://mtangemann.github.io/mlvbench) for more
