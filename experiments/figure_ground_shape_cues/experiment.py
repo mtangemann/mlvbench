@@ -8,16 +8,16 @@ from typing import Iterable, Literal
 
 import pandas as pd
 import torch
-from baselines import Baseline, iter_baselines
+from baselines import Baseline, iter_baselines, iter_batches
+from torch.utils.data import Dataset
 
 from mlvbench.datasets import (
-    DataModule,
-    FigureGroundConvexityDataModule,
-    FigureGroundParallelismDataModule,
-    FigureGroundSurroundednessDataModule,
-    FigureGroundSymmetryDataModule,
-    PrecomputedMSRA10KDataModule,
-    TexturizedMSRA10KDataModule,
+    FigureGroundConvexityDataset,
+    FigureGroundParallelismDataset,
+    FigureGroundSurroundednessDataset,
+    FigureGroundSymmetryDataset,
+    PrecomputedMSRA10KDataset,
+    TexturizedMSRA10KDataset,
 )
 from mlvbench.infrastructure import resolve_layers, save_metadata, save_model_info
 from mlvbench.models import Model, build_model
@@ -30,13 +30,13 @@ LOGGER = logging.getLogger(__name__)
 Condition = Literal[
     "natural", "texturized", "surroundedness", "convexity", "symmetry", "parallelism"
 ]
-_DATA_MODULES = {
-    "natural": PrecomputedMSRA10KDataModule,
-    "texturized": TexturizedMSRA10KDataModule,
-    "surroundedness": FigureGroundSurroundednessDataModule,
-    "convexity": FigureGroundConvexityDataModule,
-    "symmetry": FigureGroundSymmetryDataModule,
-    "parallelism": FigureGroundParallelismDataModule,
+_DATASETS = {
+    "natural": PrecomputedMSRA10KDataset,
+    "texturized": TexturizedMSRA10KDataset,
+    "surroundedness": FigureGroundSurroundednessDataset,
+    "convexity": FigureGroundConvexityDataset,
+    "symmetry": FigureGroundSymmetryDataset,
+    "parallelism": FigureGroundParallelismDataset,
 }
 
 
@@ -67,11 +67,9 @@ def warmup(config: Config) -> None:
         config.model, pretrained=config.pretrained, seed=config.model_seed
     )
 
-    # We always evaluate on all conditions, so we need to prepare all data modules.
-    for condition in _DATA_MODULES.keys():
-        data_module = _DATA_MODULES[condition]()
-        data_module.configure(model)
-        data_module.prepare_data()
+    # We always evaluate on all conditions, so we need to prepare all datasets.
+    for dataset_cls in _DATASETS.values():
+        dataset_cls.prepare_data(image_size=model.input_size)
 
 
 def run_model(config: Config, output_path: Path) -> None:
@@ -96,10 +94,10 @@ def run_model(config: Config, output_path: Path) -> None:
     )
     save_model_info(output_path, model)
 
-    data_module = _build_data_module(config.condition, model)
+    val_dataset = _build_dataset(config.condition, "val", model)
     trainer = ProbeTrainer(
-        train_dataset=data_module.train_dataset(),
-        val_dataset=data_module.val_dataset(),
+        train_dataset=_build_dataset(config.condition, "train", model),
+        val_dataset=val_dataset,
         task="binary_segmentation",
         probe="linear",
         batch_size=config.batch_size,
@@ -119,25 +117,16 @@ def run_model(config: Config, output_path: Path) -> None:
         json.dump(throughput, file)
 
     LOGGER.info(f"Evaluating '{config.condition}/val' ....")
-    trainer.evaluate(
-        model, data_module.val_dataset(), probe_path, config.save_predictions
-    )
+    trainer.evaluate(model, val_dataset, probe_path, config.save_predictions)
 
-    for condition in _DATA_MODULES.keys():
-        # configure, prepare_data and setup are cheap when the data is prepared, so we
-        # keep the code simple and recreate the training data module.
-        data_module = _build_data_module(condition, model)
-
-        test_subsets = [
-            subset for subset in data_module.subsets() if subset.startswith("test")
-        ]
-        for subset in test_subsets:
+    for condition in _DATASETS.keys():
+        for subset in _test_subsets(condition):
             LOGGER.info(f"Evaluating '{condition}/{subset}' ....")
             subset_path = output_path / "evaluations" / f"{condition}_{subset}"
             subset_path.mkdir(parents=True, exist_ok=True)
             trainer.evaluate(
                 model,
-                data_module.test_dataset(subset),
+                _build_dataset(condition, subset, model),
                 subset_path,
                 config.save_predictions,
             )
@@ -172,20 +161,16 @@ def run_baselines(config: Config, results_path: Path) -> None:
 
         task = BinarySegmentationTask()
         task.configure(baseline)
-        baseline.fit(_build_data_module(config.condition, baseline))
+        baseline.fit(_build_dataset(config.condition, "train", baseline))
 
-        for eval_condition in list(_DATA_MODULES):
-            data_module = _build_data_module(eval_condition, baseline)
-            test_subsets = [
-                subset
-                for subset in data_module.subsets()
-                if subset.startswith("test")
-            ]
-            for subset in test_subsets:
+        for eval_condition in list(_DATASETS):
+            for subset in _test_subsets(eval_condition):
                 LOGGER.info("  '%s/%s' ...", eval_condition, subset)
                 subset_path = output_path / "evaluations" / f"{eval_condition}_{subset}"
-                test_loader = data_module.test_dataloader(
-                    subset=subset, batch_size=config.batch_size, device=device
+                test_loader = iter_batches(
+                    _build_dataset(eval_condition, subset, baseline),
+                    batch_size=config.batch_size,
+                    device=device,
                 )
                 _evaluate_baseline_on_subset(
                     baseline, task, test_loader, subset_path, config.save_predictions
@@ -239,15 +224,18 @@ def _evaluate_baseline_on_subset(
     torch.save(nested, output_path / "predictions.pt")
 
 
-def _build_data_module(
+def _build_dataset(
     condition: Condition,
+    subset: str,
     model_or_baseline: Model | Baseline,
-) -> DataModule:
-    data_module = _DATA_MODULES[condition]()
-    data_module.configure(model_or_baseline)
-    data_module.prepare_data()
-    data_module.setup()
-    return data_module
+) -> Dataset:
+    # Constructing a dataset is cheap once the data is prepared.
+    return _DATASETS[condition](subset, image_size=model_or_baseline.input_size)
+
+
+def _test_subsets(condition: Condition) -> list[str]:
+    subsets = _DATASETS[condition].subsets()
+    return [subset for subset in subsets if subset.startswith("test")]
 
 
 if __name__ == "__main__":

@@ -3,13 +3,13 @@
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Generator
+from typing import Generator, Iterator
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
 
-from mlvbench.datasets import DataModule
 from mlvbench.tasks.binary_segmentation import BinarySegmentationTask
 
 LOGGER = logging.getLogger(__name__)
@@ -31,6 +31,17 @@ def iter_baselines(input_size: int, patch_size: int) -> Generator[Baseline, None
         yield baseline_cls(input_size=input_size, patch_size=patch_size)
 
 
+def iter_batches(
+    dataset: Dataset, batch_size: int, device: str | torch.device
+) -> Iterator[dict]:
+    """Iterate over the dataset in order and move all tensors to the given device."""
+    for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
+        yield {
+            key: value.to(device) if isinstance(value, torch.Tensor) else value
+            for key, value in batch.items()
+        }
+
+
 class Baseline(ABC):
     """Base class for figure-ground baselines."""
 
@@ -48,12 +59,12 @@ class Baseline(ABC):
         self.input_size = input_size
         self.patch_size = patch_size
 
-    def fit(self, data_module: DataModule) -> None:  # noqa: B027
+    def fit(self, train_dataset: Dataset) -> None:  # noqa: B027
         """Fit the baseline to the training data (default: no-op).
 
         Args:
-            data_module: A configured and prepared data module. The training split may
-                be used for fitting the baseline.
+            train_dataset: The training dataset, which may be used for fitting the
+                baseline.
         """
 
     @abstractmethod
@@ -93,18 +104,16 @@ class SpatialPriorBaseline(Baseline):
         self.prior_logits: torch.Tensor | None = None
         self.batch_size: int = batch_size
 
-    def fit(self, data_module: DataModule) -> None:
+    def fit(self, train_dataset: Dataset) -> None:
         """Fit the per-location foreground prior logits on the training set.
 
         Args:
-            data_module: A configured and prepared data module.
+            train_dataset: The training dataset.
         """
         task = BinarySegmentationTask(patch_size=self.patch_size)
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        train_loader = data_module.train_dataloader(
-            batch_size=self.batch_size, device=device, repeat=False
-        )
+        train_loader = iter_batches(train_dataset, self.batch_size, device)
 
         target_sum = None
         weight_sum = None
@@ -168,7 +177,7 @@ def _extract_regions(batch: dict[str, torch.Tensor], patch_size: int) -> Regions
     """Extract the textured regions of a batch.
 
     Args:
-        batch: A batch from the data module providing `segmentation` and optionally
+        batch: A batch from the dataset providing `segmentation` and optionally
             `texture_segmentation` with shape `(B, 1, H, W)`.
         patch_size: The patch size at which region labels are assigned to patches.
 
@@ -243,7 +252,7 @@ class RegionPropertyBaseline(Baseline, ABC):
         """Return the property value of each region.
 
         Args:
-            batch: A batch from the data module providing `__key__`, `image`,
+            batch: A batch from the dataset providing `__key__`, `image`,
                 `segmentation`, and `texture_segmentation`.
             regions: The regions of the batch, as extracted from the texture
                 segmentation.

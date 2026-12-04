@@ -1,21 +1,20 @@
-"""Data modules for testing figure-ground shape cues."""
+"""Dataset for testing parallelism as a figure-ground cue."""
 
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from scipy.ndimage import distance_transform_edt
 
-from mlvbench.cache import PrecomputedDataset
-from mlvbench.datasets._base import ProceduralDataModule
-from mlvbench.models import Model
+from mlvbench.datasets._base import ProceduralDataset
 from mlvbench.stimuli.colors import colorize
 from mlvbench.stimuli.textures import load_textures, texturize
 
 
-class FigureGroundParallelismDataModule(ProceduralDataModule):
-    """Data module for testing parallelism as a figure-ground cue."""
+class FigureGroundParallelismDataset(ProceduralDataset):
+    """Dataset for testing parallelism as a figure-ground cue."""
 
     name = "figure_ground_parallelism"
     version = "1.0.0"
@@ -32,43 +31,58 @@ class FigureGroundParallelismDataModule(ProceduralDataModule):
         },
     }
 
-    def __init__(self, seed: int = 0):
-        """Initialize the data module."""
-        super().__init__()
-        self.seed = seed
-        self.num_samples = {
-            "train": 10000,
-            "val": 1000,
-            "test": 1000,
-        }
+    def __init__(self, subset: str, image_size: int, seed: int = 0):
+        """Initialize the dataset.
 
-    def configure(self, model: Model) -> None:
-        """Configure the data module for the given model."""
-        self.image_size = model.input_size
+        Generates and caches all subsets of the dataset if not done already.
 
-    def _parameters(self) -> dict[str, Any]:
-        """Return the cache parameters for this data module."""
-        return {
-            "name": self.name,
-            "version": self.version,
-            "seed": self.seed,
-            "num_samples": self.num_samples,
-            "image_size": self.image_size,
-        }
+        Args:
+            subset: The name of the subset to load, as returned by `subsets()`.
+            image_size: The side length of the square images.
+            seed: Random seed for generating the stimuli.
+        """
+        super().__init__(subset, image_size=image_size, seed=seed)
 
-    def before_generate(self, seed: int) -> None:
+    @classmethod
+    def prepare_data(cls, image_size: int, seed: int = 0) -> Path:
+        """Generate and cache all subsets of the dataset, if not done already.
+
+        Args:
+            image_size: The side length of the square images.
+            seed: Random seed for generating the stimuli.
+
+        Returns:
+            The path of the cached dataset.
+        """
+        return cls._prepare({
+            "name": cls.name,
+            "version": cls.version,
+            "seed": seed,
+            "num_samples": cls.num_samples,
+            "image_size": image_size,
+        })
+
+    @classmethod
+    def _before_generate(cls, parameters: dict[str, Any], seed: int) -> dict[str, Any]:
         """Load the DTD textures."""
-        self.textures = load_textures("dtd", seed)
+        return {"textures": load_textures("dtd", seed)}
 
-    def generate_sample(self, subset: str, seed: int) -> dict[str, np.ndarray]:
+    @classmethod
+    def _generate_sample(
+        cls,
+        subset: str,
+        seed: int,
+        parameters: dict[str, Any],
+        resources: dict[str, Any],
+    ) -> dict[str, np.ndarray]:
         """Generate a single figure-ground parallelism sample."""
         rng = np.random.default_rng(seed=seed)
         shape_seed, texture_seed = rng.integers(0, 2**32, size=2)
         shape_rng = np.random.default_rng(seed=shape_seed)
         texture_rng = np.random.default_rng(seed=texture_seed)
 
-        segmentation = random_segmentation(shape_rng, self.image_size)
-        textures = self.textures[subset]
+        segmentation = random_segmentation(shape_rng, parameters["image_size"])
+        textures = resources["textures"][subset]
 
         if subset == "test":
             # For the test set, we consider all colorization and texturization variants
@@ -101,24 +115,6 @@ class FigureGroundParallelismDataModule(ProceduralDataModule):
             sample = {"image": image, "segmentation": segmentation}
 
         return sample
-
-    def after_generate(self) -> None:
-        """Clean up the textures after generating the samples."""
-        del self.textures
-
-    def subsets(self) -> list[str]:
-        """Return the names of all available subsets."""
-        return ["train", "val", *self._TEST_FEATURES]
-
-    def test_dataset(self, subset: str = "test") -> PrecomputedDataset:
-        """Return the requested test split (standard or reversed variant)."""
-        if subset not in self._TEST_FEATURES:
-            raise ValueError(f"Unknown test subset: {subset}")
-        return PrecomputedDataset(
-            self._path / "test",
-            features=self._TEST_FEATURES[subset],
-            mmap=False,
-        )
 
 
 

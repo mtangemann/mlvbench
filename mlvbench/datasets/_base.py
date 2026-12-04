@@ -2,11 +2,10 @@
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Generator, Iterable
+from typing import Any, ClassVar
 
 import numpy as np
-import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
 from mlvbench.cache import (
     PrecomputedDataset,
@@ -15,243 +14,92 @@ from mlvbench.cache import (
     get_cached_resource,
     precompute_dataset,
 )
-from mlvbench.models import Model
 
 
-class DataModule:
-    """Base class for data modules.
+class ProceduralDataset(PrecomputedDataset, ABC):
+    """Base class for datasets that generate stimuli procedurally.
 
-    A data module encapsulates all data processing steps for a dataset. It is inspired
-    by the [DataModule API in PyTorch Lightning](https://lightning.ai/docs/pytorch/stable/data/datamodule.html).
+    The stimuli for all subsets are generated once by [`prepare_data`][] and cached.
+    Constructing a dataset prepares the data if necessary and loads the requested
+    subset into memory.
     """
 
-    def configure(self, model: Model) -> None:
-        """Configure the data module for the given model.
+    name: ClassVar[str]
+    version: ClassVar[str]
 
-        Called by the trainer before [`prepare_data`][]. Override to store
-        model-specific attributes (e.g., input size) that are needed during data
-        preparation or dataset construction.
+    num_samples: ClassVar[dict[str, int]] = {
+        "train": 10000,
+        "val": 1000,
+        "test": 1000,
+    }
 
-        Args:
-            model: The model to configure the data module for.
-        """
+    # All test subsets are views onto the same generated test split and differ only in
+    # the image variant they read. Maps the subset name to the features to load.
+    _TEST_FEATURES: ClassVar[dict[str, dict[str, str]]] = {
+        "test": {"image": "image", "segmentation": "segmentation"},
+    }
 
-    def prepare_data(self) -> None:
-        """Download, preprocess or generate the stimuli."""
-
-    def setup(self) -> None:
-        """Perform additional setup after prepare_data (defaults to no-op)."""
-        pass
-
-    def subsets(self) -> list[str]:
-        """Return the names of all available subsets.
-
-        Returns:
-            The names of all available subsets.
-        """
-        return ["train", "val", "test"]
-
-    def train_dataset(self) -> Dataset:
-        """Return the training dataset.
-
-        This method is called by the default implementation of `train_dataloader()`.
-        Override this method to provide the training dataset, or override
-        `train_dataloader()` to build a custom data loader.
-        """
-        raise NotImplementedError(
-            "Override train_dataset() to provide a training dataset, or override " +
-            "train_dataloader() to build a custom data loader."
-        )
-
-    def val_dataset(self) -> Dataset:
-        """Return the validation dataset.
-
-        This method is called by the default implementation of `val_dataloader()`.
-        Override this method to provide the validation dataset, or override
-        `val_dataloader()` to build a custom data loader.
-        """
-        raise NotImplementedError(
-            "Override val_dataset() to provide a validation dataset, or override " +
-            "val_dataloader() to build a custom data loader."
-        )
-
-    def test_dataset(self, subset: str = "test") -> Dataset:
-        """Return the requested test dataset.
-
-        This method is called by the default implementation of `test_dataloader()`.
-        Override this method to provide the test dataset, or override
-        `test_dataloader()` to build a custom data loader.
+    def __init__(self, subset: str, **kwargs: Any):
+        """Prepare the data if necessary and load the requested subset.
 
         Args:
-            subset: The name of the test subset to construct, as returned by
-                `subsets()`.
+            subset: The name of the subset to load, as returned by [`subsets`][].
+            **kwargs: Arguments passed to `prepare_data`.
         """
-        raise NotImplementedError(
-            "Override test_dataset() to provide a test dataset, or override " +
-            "test_dataloader() to build a custom data loader."
-        )
+        if subset not in self.subsets():
+            raise ValueError(f"Unknown subset: {subset}")
 
-    def train_dataloader(
-        self,
-        batch_size: int,
-        num_workers: int = 0,
-        repeat: bool = True,
-        device: str | torch.device = "cpu",
-    ) -> Iterable[dict]:
-        """Return the data loader for the training set."""
-        return self._build_dataloader(
-            self.train_dataset(),
-            batch_size,
-            shuffle=True,
-            repeat=repeat,
-            num_workers=num_workers,
-            device=device,
-        )
+        self.subset = subset
+        path = type(self).prepare_data(**kwargs)
 
-    def val_dataloader(
-        self,
-        batch_size: int,
-        num_workers: int = 0,
-        device: str | torch.device = "cpu",
-    ) -> Iterable[dict]:
-        """Return the data loader for the validation set."""
-        return self._build_dataloader(
-            self.val_dataset(),
-            batch_size,
-            shuffle=False,
-            repeat=False,
-            num_workers=num_workers,
-            device=device,
-        )
-
-    def test_dataloader(
-        self,
-        batch_size: int,
-        num_workers: int = 0,
-        device: str | torch.device = "cpu",
-        subset: str = "test",
-    ) -> Iterable[dict]:
-        """Return the data loader for the requested test subset.
-
-        Args:
-            batch_size: The batch size.
-            num_workers: The number of worker processes.
-            device: The device the batches are placed on.
-            subset: The name of the test subset to construct, as returned by
-                `subsets()`.
-        """
-        return self._build_dataloader(
-            self.test_dataset(subset),
-            batch_size,
-            shuffle=False,
-            repeat=False,
-            num_workers=num_workers,
-            device=device,
-        )
-
-    @staticmethod
-    def _build_dataloader(
-        dataset: Dataset,
-        batch_size: int,
-        shuffle: bool = False,
-        repeat: bool = False,
-        num_workers: int = 0,
-        device: str | torch.device = "cpu",
-    ) -> Iterable[dict]:
-        """Build a data loader for the given dataset."""
-        if isinstance(device, str):
-            device = torch.device(device)
-
-        if (
-            isinstance(dataset, PrecomputedDataset)
-            and not dataset.mmap
-            and device.type == "cuda"
-        ):
-            dataloader = OnDeviceDataLoader(
-                dataset, batch_size=batch_size, shuffle=shuffle, device=device
-            )
+        if subset in ("train", "val"):
+            super().__init__(path / subset, mmap=False)
         else:
-            dataloader = DataLoader(
-                dataset,
-                batch_size=batch_size,
-                shuffle=shuffle,
-                num_workers=num_workers,
-                persistent_workers=num_workers > 0,
+            super().__init__(
+                path / "test", features=self._TEST_FEATURES[subset], mmap=False
             )
-            dataloader = _ToDevice(dataloader, device=device)
 
-        if repeat:
-            return _repeat(dataloader)
-        else:
-            return dataloader
+    @classmethod
+    def subsets(cls) -> list[str]:
+        """Return the names of all available subsets."""
+        return ["train", "val", *cls._TEST_FEATURES]
 
-
-class _ToDevice:
-    """Wrap a data loader to move all tensors in the batches to the given device.
-
-    Unlike a generator, this wrapper can be iterated multiple times (required by
-    `_repeat`) and supports `len()` if the wrapped data loader does.
-    """
-
-    def __init__(self, dataloader: Iterable, device: torch.device):
-        """Initialize the wrapper."""
-        self.dataloader = dataloader
-        self.device = device
-
-    def __len__(self) -> int:
-        """Return the number of batches of the wrapped data loader."""
-        return len(self.dataloader)
-
-    def __iter__(self) -> Generator[dict, None, None]:
-        """Yield the batches with all tensors moved to the device."""
-        for batch in self.dataloader:
-            batch_on_device = {}
-            for key, value in batch.items():
-                if isinstance(value, torch.Tensor):
-                    batch_on_device[key] = value.to(self.device, non_blocking=True)
-                else:
-                    batch_on_device[key] = value
-            yield batch_on_device
-
-
-def _repeat(dataloader: Iterable) -> Iterable:
-    """Yield batches from `dataloader` indefinitely, reshuffling each epoch.
-
-    `itertools.cycle` would cache the first epoch's batches and replay that exact
-    sequence forever, which causes any "hard" batch to recur at fixed step
-    intervals and shows up as periodic loss spikes. Re-iterating the DataLoader
-    instead lets its `RandomSampler` reshuffle each epoch.
-    """
-    while True:
-        yield from dataloader
-
-
-class ProceduralDataModule(DataModule, ABC):
-    """Base class for data modules that generate stimuli procedurally."""
-
+    @classmethod
     @abstractmethod
-    def _parameters(self) -> dict[str, Any]:
-        """Return the configuration parameters used for caching the dataset.
-
-        Called by [`prepare_data`][] after [`configure`][] has stored any
-        model-specific attributes. Previously generated data will be reused if the
-        same parameters are returned.
+    def prepare_data(cls, *args: Any, **kwargs: Any) -> Path:
+        """Generate and cache all subsets of the dataset, if not done already.
 
         Returns:
-            A dictionary of configuration parameters used for caching the dataset.
-                Previously generated data will be reused if the same configuration is
+            The path of the cached dataset.
+        """
+
+    @classmethod
+    def _prepare(
+        cls,
+        parameters: dict[str, Any],
+        resources: dict[str, Any] | None = None,
+    ) -> Path:
+        """Generate and cache the dataset subsets.
+
+        Args:
+            parameters: The configuration parameters used for caching the dataset.
+                Previously generated data will be reused if the same parameters are
                 used. The following keys are required:
 
-            - "name": The name of the data module.
-            - "version": The version of the data module.
-            - "seed": The seed used to generate the dataset.
-            - "num_samples": A dictionary of the number of samples to generate for each
-                subset. The keys must be "train", "val", and "test".
-        """
+                - "name": The name of the dataset.
+                - "version": The version of the dataset.
+                - "seed": The seed used to generate the dataset.
+                - "num_samples": A dictionary of the number of samples to generate for
+                    each subset. The keys must be "train", "val", and "test".
 
-    def prepare_data(self) -> None:
-        """Generate and cache the dataset subsets."""
-        parameters = self._parameters()
+                All parameters are passed to the generation hooks.
+            resources: Optional resources passed to the generation hooks, in addition
+                to those returned by [`_before_generate`][].
+
+        Returns:
+            The path of the cached dataset.
+        """
+        parameters = dict(parameters)
         name = parameters.pop("name")
         version = parameters.pop("version")
         seed = parameters["seed"]
@@ -265,8 +113,7 @@ class ProceduralDataModule(DataModule, ABC):
         path = get_cached_resource(name, version, parameters)
 
         if path is not None:
-            self._path = path
-            return
+            return path
 
         path = create_cached_resource(name, version, parameters)
 
@@ -274,19 +121,22 @@ class ProceduralDataModule(DataModule, ABC):
         # preperation seed doesn't change when the number of samples change.
         rng = np.random.default_rng(seed=seed)
         before_generate_seed = rng.integers(0, 2**32).item()
-        sample_seeds = self.generate_sample_seeds(num_samples, rng)
+        sample_seeds = cls._generate_sample_seeds(num_samples, rng)
 
-        self.before_generate(before_generate_seed)
+        resources = {
+            **(resources or {}),
+            **cls._before_generate(parameters, before_generate_seed),
+        }
 
         for subset, subset_sample_seeds in sample_seeds.items():
-            self.generate_subset(subset, subset_sample_seeds, path)
+            cls._generate_subset(
+                subset, subset_sample_seeds, path, parameters, resources
+            )
 
-        self.after_generate()
-
-        self._path = finalize_cached_resource(path)
+        return finalize_cached_resource(path)
 
     @staticmethod
-    def generate_sample_seeds(
+    def _generate_sample_seeds(
         num_samples: dict[str, int],
         rng: np.random.Generator,
     ) -> dict[str, list[int]]:
@@ -298,13 +148,30 @@ class ProceduralDataModule(DataModule, ABC):
             for subset, subset_rng in zip(subsets, subset_rngs, strict=True)
         }
 
-    def before_generate(self, seed: int) -> None:
-        """Set up resources before generating the samples."""
-        pass
+    @classmethod
+    def _before_generate(cls, parameters: dict[str, Any], seed: int) -> dict[str, Any]:
+        """Set up resources before generating the samples.
 
-    def generate_subset(self, subset: str, sample_seeds: list[int], path: Path) -> None:
+        Args:
+            parameters: The dataset parameters (without name and version).
+            seed: The seed for setting up the resources.
+
+        Returns:
+            Resources passed to [`_generate_subset`][] and [`_generate_sample`][].
+        """
+        return {}
+
+    @classmethod
+    def _generate_subset(
+        cls,
+        subset: str,
+        sample_seeds: list[int],
+        path: Path,
+        parameters: dict[str, Any],
+        resources: dict[str, Any],
+    ) -> None:
         """Generate the samples for the given subset."""
-        generate_sample = self.generate_sample
+        generate_sample = cls._generate_sample
 
         class _Subset(Dataset):
             def __init__(self, sample_seeds: list[int]):
@@ -315,82 +182,20 @@ class ProceduralDataModule(DataModule, ABC):
 
             def __getitem__(self, index: int) -> dict[str, np.ndarray]:
                 seed = self.sample_seeds[index]
-                sample = generate_sample(subset, seed)
+                sample = generate_sample(subset, seed, parameters, resources)
                 sample["__key__"] = str(index)
                 return sample
 
         dataset = _Subset(sample_seeds)
         precompute_dataset(dataset, path / subset)
 
+    @classmethod
     @abstractmethod
-    def generate_sample(self, subset: str, seed: int) -> dict[str, np.ndarray]:
+    def _generate_sample(
+        cls,
+        subset: str,
+        seed: int,
+        parameters: dict[str, Any],
+        resources: dict[str, Any],
+    ) -> dict[str, np.ndarray]:
         """Generate a sample for the given subset."""
-        pass
-
-    def after_generate(self) -> None:
-        """Clean up resources after generating the samples."""
-        pass
-
-    def train_dataset(self) -> PrecomputedDataset:
-        """Return the training split."""
-        if not hasattr(self, "_path"):
-            raise ValueError("Data module not prepared. Call prepare_data() first.")
-        return PrecomputedDataset(self._path / "train", mmap=False)
-
-    def val_dataset(self) -> PrecomputedDataset:
-        """Return the validation split."""
-        if not hasattr(self, "_path"):
-            raise ValueError("Data module not prepared. Call prepare_data() first.")
-        return PrecomputedDataset(self._path / "val", mmap=False)
-
-    def test_dataset(self, subset: str = "test") -> PrecomputedDataset:
-        """Return the test split."""
-        if subset != "test":
-            raise ValueError(f"Unknown test subset: {subset}")
-        if not hasattr(self, "_path"):
-            raise ValueError("Data module not prepared. Call prepare_data() first.")
-        return PrecomputedDataset(self._path / "test", mmap=False)
-
-
-class OnDeviceDataLoader:
-    """DataLoader for datasets on the GPU."""
-
-    def __init__(
-        self,
-        dataset: PrecomputedDataset,
-        device: torch.device,
-        batch_size: int = 1,
-        shuffle: bool = False,
-        drop_last: bool = False,
-    ):
-        """Initialize the data loader."""
-        self.dataset = dataset
-        self.device = device
-        self.batch_size = batch_size
-
-        for key in dataset.buffers:
-            self.dataset.buffers[key] = self.dataset.buffers[key].to(device)
-
-        if shuffle:
-            self.sampler = torch.utils.data.RandomSampler(dataset)
-        else:
-            self.sampler = torch.utils.data.SequentialSampler(dataset)
-
-        self.sampler = torch.utils.data.BatchSampler(
-            self.sampler, batch_size, drop_last
-        )
-
-    def __len__(self) -> int:
-        """Return the number of batches in this data loader."""
-        return len(self.sampler)
-
-    def __iter__(self) -> Generator[dict, None, None]:
-        """Yield the batches in this data loader."""
-        for indices in self.sampler:
-            index_tensor = torch.tensor(indices, device=self.device)
-            sample = {
-                key: self.dataset.buffers[buffer_name][index_tensor]
-                for key, buffer_name in self.dataset.feature_buffers.items()
-            }
-            sample["__key__"] = [self.dataset.keys[i] for i in indices]
-            yield sample
