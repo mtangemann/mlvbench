@@ -6,7 +6,7 @@ from pathlib import Path
 
 import PIL.Image
 import torch
-from torch.utils.data import Dataset, random_split
+from torch.utils.data import Dataset, Subset, random_split
 from torchvision.transforms import Compose
 
 from mlvbench.cache import (
@@ -16,9 +16,7 @@ from mlvbench.cache import (
     get_cached_resource,
     precompute_dataset,
 )
-from mlvbench.datasets import DataModule
 from mlvbench.download import download
-from mlvbench.models import Model
 from mlvbench.stimuli.transforms import (
     BinarizeSegmentation,
     CenterCrop,
@@ -33,122 +31,127 @@ LOGGER = logging.getLogger(__name__)
 _MSRA10K_URL = "http://mftp.mmcheng.net/Data/MSRA10K_Imgs_GT.zip"
 
 
-class MSRA10KDataModule(DataModule):
-    """Data module for the MSRA-10K dataset."""
+class MSRA10KDataset(Subset):
+    """The MSRA-10K dataset, loaded on the fly from the downloaded archive.
 
-    name = "msra10k"
-    version = "1.0.1"
+    The images are split randomly into train (80%), val (10%) and test (10%) subsets.
+    """
 
-    def __init__(self, seed: int = 0, to_numpy: bool = False) -> None:
-        """Initialize the data module.
+    def __init__(
+        self,
+        subset: str,
+        image_size: int,
+        seed: int = 0,
+        to_numpy: bool = False,
+    ) -> None:
+        """Initialize the dataset.
+
+        Downloads the dataset if not done already.
 
         Args:
+            subset: The name of the subset to load, as returned by `subsets()`.
+            image_size: The side length of the square images.
             seed: Seed used for splitting the dataset into train, val, and test subsets.
             to_numpy: Whether to convert the tensors to numpy arrays.
         """
-        super().__init__()
-        self.seed = seed
-        self.to_numpy = to_numpy
+        if subset not in self.subsets():
+            raise ValueError(f"Unknown subset: {subset}")
 
-    def configure(self, model: Model) -> None:
-        """Configure the data module for the given model."""
-        self.image_size = model.input_size
+        self.subset = subset
+        path = self.prepare_data()
 
-    def prepare_data(self) -> None:
-        """Download the dataset."""
-        self.path = download(_MSRA10K_URL)
-
-    def setup(self) -> None:
-        """Create the train/val/test index splits."""
         transforms = [
             ToTensor(),
             BinarizeSegmentation(),
             CenterCrop(),
-            Resize(self.image_size),
+            Resize(image_size),
         ]
-        if self.to_numpy:
+        if to_numpy:
             transforms.append(ToNumpy())
-        dataset = MSRA10KDataset(self.path, transform= Compose(transforms))
-        generator = torch.Generator().manual_seed(self.seed)
-        self._train, self._val, self._test = random_split(
-            dataset, [0.8, 0.1, 0.1], generator=generator
-        )
+        dataset = _MSRA10KArchive(path, transform=Compose(transforms))
+        generator = torch.Generator().manual_seed(seed)
+        splits = random_split(dataset, [0.8, 0.1, 0.1], generator=generator)
+        split = dict(zip(self.subsets(), splits, strict=True))[subset]
 
-    def train_dataset(self):
-        """Return the training split."""
-        return self._train
+        super().__init__(dataset, split.indices)
 
-    def val_dataset(self):
-        """Return the validation split."""
-        return self._val
+    @classmethod
+    def subsets(cls) -> list[str]:
+        """Return the names of all available subsets."""
+        return ["train", "val", "test"]
 
-    def test_dataset(self, subset: str = "test"):
-        """Return the test split."""
-        if subset != "test":
-            raise ValueError(f"Unknown test subset: {subset}")
-        return self._test
+    @classmethod
+    def prepare_data(cls) -> Path:
+        """Download the dataset, if not done already.
+
+        Returns:
+            The path of the downloaded archive.
+        """
+        return download(_MSRA10K_URL)
 
 
-class PrecomputedMSRA10KDataModule(DataModule):
-    """Precomputed data module for the MSRA-10K dataset."""
+class PrecomputedMSRA10KDataset(PrecomputedDataset):
+    """The MSRA-10K dataset, precomputed for a given image size.
+
+    The subsets are identical to those of [`MSRA10KDataset`][].
+    """
 
     name = "msra10k"
     version = "2.0.1"
 
-    def __init__(self, seed: int = 0) -> None:
-        """Initialize the data module.
+    def __init__(self, subset: str, image_size: int, seed: int = 0) -> None:
+        """Initialize the dataset.
+
+        Precomputes and caches all subsets of the dataset if not done already.
 
         Args:
+            subset: The name of the subset to load, as returned by `subsets()`.
+            image_size: The side length of the square images.
             seed: Seed used for splitting the dataset into train, val, and test subsets.
         """
-        self.seed = seed
+        if subset not in self.subsets():
+            raise ValueError(f"Unknown subset: {subset}")
 
-    def configure(self, model: Model) -> None:
-        """Configure the data module for the given model."""
-        self.image_size = model.input_size
+        self.subset = subset
+        path = self.prepare_data(image_size=image_size, seed=seed)
+        super().__init__(path / subset, mmap=False)
 
-    def prepare_data(self) -> None:
-        """Precompute and cache the dataset."""
+    @classmethod
+    def subsets(cls) -> list[str]:
+        """Return the names of all available subsets."""
+        return ["train", "val", "test"]
+
+    @classmethod
+    def prepare_data(cls, image_size: int, seed: int = 0) -> Path:
+        """Precompute and cache all subsets of the dataset, if not done already.
+
+        Args:
+            image_size: The side length of the square images.
+            seed: Seed used for splitting the dataset into train, val, and test subsets.
+
+        Returns:
+            The path of the cached dataset.
+        """
         parameters = {
-            "seed": self.seed,
-            "image_size": self.image_size,
+            "seed": seed,
+            "image_size": image_size,
         }
 
-        path = get_cached_resource(self.name, self.version, parameters)
+        path = get_cached_resource(cls.name, cls.version, parameters)
         if path is not None:
-            self._path = path
-            return
+            return path
 
-        msra10k = MSRA10KDataModule(self.seed, to_numpy=True)
-        msra10k.image_size = self.image_size
-        msra10k.prepare_data()
-        msra10k.setup()
+        path = create_cached_resource(cls.name, cls.version, parameters)
 
-        path = create_cached_resource(self.name, self.version, parameters)
+        for subset in MSRA10KDataset.subsets():
+            dataset = MSRA10KDataset(subset, image_size, seed, to_numpy=True)
+            precompute_dataset(dataset, path / subset)
 
-        precompute_dataset(msra10k.train_dataset(), path / "train")
-        precompute_dataset(msra10k.val_dataset(), path / "val")
-        precompute_dataset(msra10k.test_dataset(), path / "test")
-
-        self._path = finalize_cached_resource(path)
-
-    def train_dataset(self):
-        """Return the training split."""
-        return PrecomputedDataset(self._path / "train", mmap=False)
-
-    def val_dataset(self):
-        """Return the validation split."""
-        return PrecomputedDataset(self._path / "val", mmap=False)
-
-    def test_dataset(self, subset: str = "test"):
-        """Return the test split."""
-        if subset != "test":
-            raise ValueError(f"Unknown test subset: {subset}")
-        return PrecomputedDataset(self._path / "test", mmap=False)
+        return finalize_cached_resource(path)
 
 
-class MSRA10KDataset(Dataset):
-    """Dataset for the MSRA-10K dataset."""
+class _MSRA10KArchive(Dataset):
+    """Reads the images and masks from the MSRA-10K archive."""
 
     def __init__(self, path: Path, transform: callable = None):
         """Initialize the dataset.

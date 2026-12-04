@@ -2,16 +2,17 @@
 
 The [`ProbeTrainer`][mlvbench.trainer.ProbeTrainer] is the core component that allows
 fitting task-specific probes to pretrained vision encoders. Creating a `ProbeTrainer`
-requires specifying task, probe type and data module. For example:
+requires specifying training and validation datasets, task and probe type. For
+example:
 
 ```python
-data_module = MyDataModule(...)
 trainer = ProbeTrainer(
-    task: "binary_segmentation",
-    probe: "linear",
-    data_module: data_module,
-    batch_size: 256,
-    max_steps: 1000,
+    train_dataset=train_dataset,
+    val_dataset=val_dataset,
+    task="binary_segmentation",
+    probe="linear",
+    batch_size=256,
+    max_steps=1000,
 )
 ```
 
@@ -27,8 +28,7 @@ for probe in model.probes:
     print(probe.layer)
 
 # Evaluate probes
-test_loader = data_module.test_loader(batch_size=256)
-trainer.evaluate(model, test_loader, "output/example/evaluation")
+trainer.evaluate(model, test_dataset, "output/example/evaluation")
 ```
 
 Have a look at the [`ProbeTrainer`][mlvbench.trainer.ProbeTrainer] class for more
@@ -37,14 +37,15 @@ options that allow customizing the training process.
 
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
 from pathlib import Path
 from typing import Any, Literal
 
 import pandas as pd
 import torch
+from torch.utils.data import DataLoader, Dataset
 
-from mlvbench.datasets import DataModule
+from mlvbench.cache import PrecomputedDataset
 from mlvbench.models import Features, Model
 from mlvbench.monitoring import ThroughputMonitor
 from mlvbench.probes import Probe, build_probe
@@ -60,7 +61,8 @@ class ProbeTrainer:
     # IDEA Use proper probe type registry.
     def __init__(
         self,
-        data_module: DataModule,
+        train_dataset: Dataset,
+        val_dataset: Dataset,
         task: Task | str,
         probe: str,
         batch_size: int,
@@ -79,7 +81,10 @@ class ProbeTrainer:
         """Initialize the trainer.
 
         Args:
-            data_module: The data module providing training and validation data.
+            train_dataset: The dataset to fit the probes on. The dataset must be ready
+                to use, i.e. any data preparation has to happen before.
+            val_dataset: The dataset used for validation during training (early
+                stopping and selecting the best hyperparameters per layer).
             task: The task to train the probe on. Can be a string (name of the task) or
                 a Task object.
             probe: The name of the probe type to train (e.g. `"linear"`). Custom types
@@ -122,7 +127,8 @@ class ProbeTrainer:
                 f"of the actual batch size {batch_size}"
             )
 
-        self.data_module: DataModule = data_module
+        self.train_dataset: Dataset = train_dataset
+        self.val_dataset: Dataset = val_dataset
         self.task: Task = build_task(task) if isinstance(task, str) else task
         self.probe: str = probe
         self.batch_size: int = batch_size
@@ -176,10 +182,6 @@ class ProbeTrainer:
 
         self.task.configure(model)
 
-        self.data_module.configure(model)
-        self.data_module.prepare_data()
-        self.data_module.setup()
-
         probes, throughput = self._fit_probes(model, layers)
         model.probes = probes
 
@@ -199,11 +201,21 @@ class ProbeTrainer:
         device = model.device
         step = 0
 
-        train_loader = self.data_module.train_dataloader(
-            batch_size=self.batch_size, num_workers=self.num_workers, device=device
+        train_loader = self._build_dataloader(
+            self.train_dataset,
+            self.batch_size,
+            shuffle=True,
+            repeat=True,
+            num_workers=self.num_workers,
+            device=device,
         )
-        val_loader = self.data_module.val_dataloader(
-            batch_size=self.batch_size, num_workers=self.num_workers, device=device
+        val_loader = self._build_dataloader(
+            self.val_dataset,
+            self.batch_size,
+            shuffle=False,
+            repeat=False,
+            num_workers=self.num_workers,
+            device=device,
         )
 
         monitor = ThroughputMonitor(
@@ -336,7 +348,7 @@ class ProbeTrainer:
     def evaluate(
         self,
         model: Model,
-        dataloader: Iterable[dict],
+        dataset: Dataset,
         output_path: Path,
         save_predictions: int = 8,
     ) -> None:
@@ -352,7 +364,8 @@ class ProbeTrainer:
 
         Args:
             model: The model with attached probes to evaluate.
-            dataloader: The data loader to evaluate on.
+            dataset: The dataset to evaluate on. Batches are built with the trainer's
+                `batch_size` and `num_workers` and placed on the model's device.
             output_path: The path to save the results to.
             save_predictions: Maximum number of predictions to save in `predictions.pt`.
                 Set to 0 to disable.
@@ -364,6 +377,15 @@ class ProbeTrainer:
             self.task.get_evaluator(save_predictions) for _ in model.probes
         ]
         layers = list(dict.fromkeys(probe.layer for probe in model.probes))
+
+        dataloader = self._build_dataloader(
+            dataset,
+            self.batch_size,
+            shuffle=False,
+            repeat=False,
+            num_workers=self.num_workers,
+            device=model.device,
+        )
 
         for batch in dataloader:
             features = model.forward_features(batch["image"], layers=layers)
@@ -453,6 +475,127 @@ class ProbeTrainer:
                         )
                     )
         return probes
+
+    @staticmethod
+    def _build_dataloader(
+        dataset: Dataset,
+        batch_size: int,
+        shuffle: bool = False,
+        repeat: bool = False,
+        num_workers: int = 0,
+        device: str | torch.device = "cpu",
+    ) -> Iterable[dict]:
+        """Build a data loader for the given dataset."""
+        if isinstance(device, str):
+            device = torch.device(device)
+
+        if (
+            isinstance(dataset, PrecomputedDataset)
+            and not dataset.mmap
+            and device.type == "cuda"
+        ):
+            dataloader = _OnDeviceDataLoader(
+                dataset, batch_size=batch_size, shuffle=shuffle, device=device
+            )
+        else:
+            dataloader = DataLoader(
+                dataset,
+                batch_size=batch_size,
+                shuffle=shuffle,
+                num_workers=num_workers,
+                persistent_workers=num_workers > 0,
+            )
+            dataloader = _ToDevice(dataloader, device=device)
+
+        if repeat:
+            return _repeat(dataloader)
+        else:
+            return dataloader
+
+
+class _ToDevice:
+    """Wrap a data loader to move all tensors in the batches to the given device."""
+
+    def __init__(self, dataloader: Iterable, device: torch.device):
+        """Initialize the wrapper."""
+        self.dataloader = dataloader
+        self.device = device
+
+    def __len__(self) -> int:
+        """Return the number of batches of the wrapped data loader."""
+        return len(self.dataloader)
+
+    def __iter__(self) -> Generator[dict, None, None]:
+        """Yield the batches with all tensors moved to the device."""
+        for batch in self.dataloader:
+            batch_on_device = {}
+            for key, value in batch.items():
+                if isinstance(value, torch.Tensor):
+                    batch_on_device[key] = value.to(self.device, non_blocking=True)
+                else:
+                    batch_on_device[key] = value
+            yield batch_on_device
+
+
+def _repeat(dataloader: Iterable) -> Iterable:
+    """Yield batches from `dataloader` indefinitely, reshuffling each epoch.
+
+    `itertools.cycle` would cache the first epoch's batches and replay that exact
+    sequence forever, which causes any "hard" batch to recur at fixed step
+    intervals and shows up as periodic loss spikes. Re-iterating the DataLoader
+    instead lets its `RandomSampler` reshuffle each epoch.
+    """
+    while True:
+        yield from dataloader
+
+
+class _OnDeviceDataLoader:
+    """DataLoader for precomputed datasets that are moved to the GPU as a whole.
+
+    The loader keeps its own on-device copy of the dataset buffers and does not modify
+    the dataset. The GPU memory is therefore released once the loader is discarded,
+    even if the dataset itself is still referenced (e.g. by the trainer).
+    """
+
+    def __init__(
+        self,
+        dataset: PrecomputedDataset,
+        device: torch.device,
+        batch_size: int = 1,
+        shuffle: bool = False,
+        drop_last: bool = False,
+    ):
+        """Initialize the data loader."""
+        self.dataset = dataset
+        self.device = device
+        self.batch_size = batch_size
+        self.buffers = {
+            key: buffer.to(device) for key, buffer in dataset.buffers.items()
+        }
+
+        if shuffle:
+            self.sampler = torch.utils.data.RandomSampler(dataset)
+        else:
+            self.sampler = torch.utils.data.SequentialSampler(dataset)
+
+        self.sampler = torch.utils.data.BatchSampler(
+            self.sampler, batch_size, drop_last
+        )
+
+    def __len__(self) -> int:
+        """Return the number of batches in this data loader."""
+        return len(self.sampler)
+
+    def __iter__(self) -> Generator[dict, None, None]:
+        """Yield the batches in this data loader."""
+        for indices in self.sampler:
+            index_tensor = torch.tensor(indices, device=self.device)
+            sample = {
+                key: self.buffers[buffer_name][index_tensor]
+                for key, buffer_name in self.dataset.feature_buffers.items()
+            }
+            sample["__key__"] = [self.dataset.keys[i] for i in indices]
+            yield sample
 
 
 class _ProbeWithTrainingState:

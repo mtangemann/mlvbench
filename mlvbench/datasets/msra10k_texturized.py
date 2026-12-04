@@ -1,4 +1,4 @@
-"""Data modules for testing figure-ground shape cues."""
+"""MSRA-10K segmentation masks filled with textures or colors."""
 
 from pathlib import Path
 from typing import Any
@@ -6,17 +6,16 @@ from typing import Any
 import numpy as np
 from torch.utils.data import Dataset
 
-from mlvbench.cache import PrecomputedDataset, precompute_dataset
-from mlvbench.datasets import MSRA10KDataModule
-from mlvbench.datasets._base import ProceduralDataModule
-from mlvbench.models import Model
+from mlvbench.cache import precompute_dataset
+from mlvbench.datasets._base import ProceduralDataset
+from mlvbench.datasets.msra10k import MSRA10KDataset
 from mlvbench.stimuli.colors import colorize
 from mlvbench.stimuli.shapes import split_figure
 from mlvbench.stimuli.textures import load_textures, texturize
 
 
-class TexturizedMSRA10KDataModule(ProceduralDataModule):
-    """Data module filling MSRA-10K segmentation masks with DTD textures or colors."""
+class TexturizedMSRA10KDataset(ProceduralDataset):
+    """Dataset filling MSRA-10K segmentation masks with DTD textures or colors."""
 
     name = "msra10k_texturized"
     version = "1.0.0"
@@ -44,64 +43,70 @@ class TexturizedMSRA10KDataModule(ProceduralDataModule):
         },
     }
 
-    def __init__(self, seed: int = 0):
-        """Initialize the data module.
+    def __init__(self, subset: str, image_size: int, seed: int = 0):
+        """Initialize the dataset.
+
+        Generates and caches all subsets of the dataset if not done already.
 
         Args:
+            subset: The name of the subset to load, as returned by `subsets()`.
+            image_size: The side length of the square images.
             seed: Seed used for reproducibility.
         """
-        super().__init__()
-        self.seed = seed
+        super().__init__(subset, image_size=image_size, seed=seed)
 
-    def configure(self, model: Model) -> None:
-        """Configure the data module for the given model."""
-        self.image_size = model.input_size
+    @classmethod
+    def prepare_data(cls, image_size: int, seed: int = 0) -> Path:
+        """Set up the MSRA-10K source data and generate the texturized dataset.
 
-    def _parameters(self) -> dict[str, Any]:
-        """Return the cache parameters for this data module."""
-        return {
-            "name": self.name,
-            "version": self.version,
-            "seed": self.seed,
-            "num_samples": self.num_samples,
-            "image_size": self.image_size,
-        }
+        Args:
+            image_size: The side length of the square images.
+            seed: Seed used for reproducibility.
 
-    def prepare_data(self) -> None:
-        """Set up the MSRA-10K source data and generate the texturized dataset."""
-        # Reusing the natural data module verbatim is what guarantees that the masks,
-        # the split assignment and the order within each split match the natural
-        # condition exactly.
-        source = MSRA10KDataModule(seed=self.seed, to_numpy=True)
-        source.image_size = self.image_size
-        source.prepare_data()
-        source.setup()
-
-        # The insertion order must match the order in which `generate_sample_seeds`
+        Returns:
+            The path of the cached dataset.
+        """
+        # Reusing the natural dataset verbatim is what guarantees that the masks, the
+        # split assignment and the order within each split match the natural condition
+        # exactly.
+        # The insertion order must match the order in which `_generate_sample_seeds`
         # spawns the per-subset generators.
-        self._splits = {
-            "train": source.train_dataset(),
-            "val": source.val_dataset(),
-            "test": source.test_dataset(),
+        splits = {
+            subset: MSRA10KDataset(subset, image_size, seed=seed, to_numpy=True)
+            for subset in ["train", "val", "test"]
         }
-        self.num_samples = {
-            subset: len(split) for subset, split in self._splits.items()
+        num_samples = {subset: len(split) for subset, split in splits.items()}
+
+        parameters = {
+            "name": cls.name,
+            "version": cls.version,
+            "seed": seed,
+            "num_samples": num_samples,
+            "image_size": image_size,
         }
+        return cls._prepare(parameters, resources={"splits": splits})
 
-        super().prepare_data()
-
-    def before_generate(self, seed: int) -> None:
+    @classmethod
+    def _before_generate(cls, parameters: dict[str, Any], seed: int) -> dict[str, Any]:
         """Load the DTD textures."""
-        self.textures = load_textures("dtd", seed)
+        return {"textures": load_textures("dtd", seed)}
 
-    def generate_subset(self, subset: str, sample_seeds: list[int], path: Path) -> None:
+    @classmethod
+    def _generate_subset(
+        cls,
+        subset: str,
+        sample_seeds: list[int],
+        path: Path,
+        parameters: dict[str, Any],
+        resources: dict[str, Any],
+    ) -> None:
         """Generate the samples for the given subset.
 
         This dataset is not purely procedural since but derived from the original
         MSRA10K dataset. So we need to customize this function.
         """
-        split = self._splits[subset]
-        generate_sample = self.generate_sample
+        split = resources["splits"][subset]
+        generate_sample = cls._generate_sample
 
         class _Subset(Dataset):
             def __init__(self, sample_seeds: list[int]):
@@ -112,26 +117,33 @@ class TexturizedMSRA10KDataModule(ProceduralDataModule):
 
             def __getitem__(self, index: int) -> dict[str, np.ndarray]:
                 source = split[index]
-                sample = generate_sample(subset, self.sample_seeds[index], source)
+                sample = generate_sample(
+                    subset, self.sample_seeds[index], parameters, resources, source
+                )
                 sample["__key__"] = source["__key__"]
                 return sample
 
         precompute_dataset(_Subset(sample_seeds), path / subset)
 
-    def generate_sample(
-        self,
+    @classmethod
+    def _generate_sample(
+        cls,
         subset: str,
         seed: int,
+        parameters: dict[str, Any],
+        resources: dict[str, Any],
         source: dict[str, np.ndarray],
     ) -> dict[str, np.ndarray]:
         """Texturize a single MSRA-10K sample.
 
         The signature is widened by `source` compared to the base class.
-        `generate_subset` above is the only caller.
+        `_generate_subset` above is the only caller.
 
         Args:
             subset: The name of the subset the sample belongs to.
-            seed: The sample seed drawn by [`ProceduralDataModule.prepare_data`][].
+            seed: The sample seed drawn by [`ProceduralDataset._prepare`][].
+            parameters: The dataset parameters.
+            resources: The resources returned by `_before_generate`.
             source: The MSRA-10K sample providing the segmentation mask.
 
         Returns:
@@ -146,7 +158,7 @@ class TexturizedMSRA10KDataModule(ProceduralDataModule):
         split_rng = np.random.default_rng(seed=split_seed)
 
         segmentation = source["segmentation"]
-        textures = self.textures[subset]
+        textures = resources["textures"][subset]
 
         if subset == "test":
             # For the test set, we consider all colorization and texturization variants
@@ -197,21 +209,3 @@ class TexturizedMSRA10KDataModule(ProceduralDataModule):
             sample = {"image": image, "segmentation": segmentation}
 
         return sample
-
-    def after_generate(self) -> None:
-        """Clean up the textures after generating the samples."""
-        del self.textures
-
-    def subsets(self) -> list[str]:
-        """Return the names of all available subsets."""
-        return ["train", "val", *self._TEST_FEATURES]
-
-    def test_dataset(self, subset: str = "test") -> PrecomputedDataset:
-        """Return the requested test split (standard, reversed, or figure-split)."""
-        if subset not in self._TEST_FEATURES:
-            raise ValueError(f"Unknown test subset: {subset}")
-        return PrecomputedDataset(
-            self._path / "test",
-            features=self._TEST_FEATURES[subset],
-            mmap=False,
-        )

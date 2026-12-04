@@ -34,14 +34,17 @@ Have a look at the [`mlvbench.models`](API/mlvbench.models/) module and the [lis
 ```python
 from mlvbench.trainer import ProbeTrainer
 
-data_module = MyDataModule(...)
+train_dataset = ...  # Any torch Dataset yielding dicts with "image" and targets
+val_dataset = ...
+test_dataset = ...
 
 trainer = ProbeTrainer(
-    task: "binary_segmentation",
-    probe: "linear",
-    data_module: data_module,
-    batch_size: 256,
-    max_steps: 1000,
+    train_dataset=train_dataset,
+    val_dataset=val_dataset,
+    task="binary_segmentation",
+    probe="linear",
+    batch_size=256,
+    max_steps=1000,
 )
 
 model = build_model("timm/vit_base_patch16_siglip_224.v2_webli")
@@ -53,8 +56,7 @@ for probe in model.probes:
     print(probe.layer)
 
 # Evaluate probes
-test_loader = data_module.test_loader(batch_size=256)
-trainer.evaluate(model, test_loader, "output/example/evaluation")
+trainer.evaluate(model, test_dataset, "output/example/evaluation")
 ```
 
 The documentation for [`mlvbench.trainer`](API/mlvbench.trainer) provides more information for how to customize the probe fitting.
