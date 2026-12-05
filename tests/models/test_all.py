@@ -306,3 +306,26 @@ def test_forward_features_rejects_non_divisible_input(
 
     with torch.no_grad(), pytest.raises(ValueError, match="not divisible by the patch"):
         model.forward_features(image)
+
+
+def test_forward_features_supports_non_native_resolution(
+    provider: Provider, device: torch.device
+):
+    """`forward_features` accepts non-native, non-square patch-divisible inputs."""
+    model = _build_model_for_forward(provider, device)
+
+    height = model.input_size + 2 * model.patch_size
+    width = model.input_size - model.patch_size
+    grid_size = (height // model.patch_size, width // model.patch_size)
+    image = torch.randint(
+        0, 256, (1, 3, height, width), dtype=torch.uint8, device=device
+    )
+
+    with torch.no_grad():
+        features = model.forward_features(image)
+
+    assert features.layout.grid_size == grid_size
+    assert set(features.layers) == set(model.layer_names)
+    num_tokens = grid_size[0] * grid_size[1]
+    for layer in model.layer_names:
+        assert features.patch(layer).shape == (1, num_tokens, model.embed_dim)

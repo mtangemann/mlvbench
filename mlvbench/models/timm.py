@@ -402,8 +402,19 @@ class TimmModel(Model):
         self._name = name
 
         with torch.random.fork_rng():
-            torch.manual_seed(seed)
-            self._model = timm.create_model(name, pretrained=self.pretrained)
+            try:
+                torch.manual_seed(seed)
+                self._model = timm.create_model(
+                    name, pretrained=pretrained, dynamic_img_size=True
+                )
+            except TypeError as error:
+                # Some models (e.g., BEiT) do not support a dynamic_img_size option.
+                if "dynamic_img_size" not in str(error):
+                    raise
+                # Reseed so that the random initialization stays deterministic.
+                torch.manual_seed(seed)
+                self._model = timm.create_model(name, pretrained=pretrained)
+
         self._model.eval()
 
         config = resolve_data_config(self._model.pretrained_cfg)

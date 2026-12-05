@@ -19,6 +19,10 @@ _SUPPORTED_MODELS = [
 ]
 
 
+class _StopForward(Exception):
+    """Raised from a forward hook to stop the forward pass early."""
+
+
 def list_diffusers_models() -> list[str]:
     """List available diffusers models."""
     return [f"diffusers/{name}" for name in _SUPPORTED_MODELS]
@@ -185,8 +189,11 @@ class DiffusersModel(Model):
             latent = (1.0 - self._timestep) * latent + self._timestep * noise
 
         # Add hooks to capture the outputs of each transformer block.
+        # The forward pass is stopped after the last requested block. This skips the
+        # final unpatchify step which raises for non-square inputs.
         features: dict[int, torch.Tensor] = {}
         handles = []
+        last_layer_index = max(layer_indices)
 
         def make_hook(layer_index: int):
             def hook(
@@ -196,6 +203,8 @@ class DiffusersModel(Model):
                     features[layer_index] = output[0].detach()
                 else:
                     features[layer_index] = output.detach()
+                if layer_index == last_layer_index:
+                    raise _StopForward
 
             return hook
 
@@ -219,7 +228,8 @@ class DiffusersModel(Model):
                 (batch_size,), 1000, device=device, dtype=torch.long
             )
             self._transformer(latent, timestep=timestep, class_labels=class_labels)
-
+        except _StopForward:
+            pass
         finally:
             # Remove hooks after the forward pass.
             for handle in handles:
