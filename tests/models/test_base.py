@@ -48,6 +48,10 @@ class _StubModel(Model):
         return "https://example.com/stub"
 
     @property
+    def has_final_norm(self) -> bool:
+        return False
+
+    @property
     def token_layout(self) -> TokenLayout:
         # Four patch tokens on a 2x2 grid, no prefix tokens.
         return TokenLayout(prefix=(), grid_size=None)
@@ -104,7 +108,8 @@ def test_from_checkpoint_roundtrip(tmp_path, monkeypatch):
         device="auto",
         compile=False,
         pretrained=True,
-        seed=None: _StubModel(
+        seed=None,
+        norm=False: _StubModel(
             name=name, embed_dim=8
         ),
     )
@@ -170,7 +175,8 @@ def test_from_checkpoint_restores_weights(tmp_path, monkeypatch, include_weights
         device="auto",
         compile=False,
         pretrained=True,
-        seed=None: _StubModel(
+        seed=None,
+        norm=False: _StubModel(
             name=name, embed_dim=8
         ),
     )
@@ -211,7 +217,8 @@ def test_custom_probe_roundtrip(tmp_path, monkeypatch):
         device="auto",
         compile=False,
         pretrained=True,
-        seed=None: _StubModel(
+        seed=None,
+        norm=False: _StubModel(
             name=name, embed_dim=8
         ),
     )

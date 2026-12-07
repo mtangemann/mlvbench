@@ -384,6 +384,7 @@ class TimmModel(Model):
         pretrained: bool = True,
         precision: Literal["auto", "float32", "bfloat16"] = "auto",
         seed: int = 0,
+        norm: bool = False,
     ):
         """Initialize the model.
 
@@ -393,8 +394,14 @@ class TimmModel(Model):
             pretrained: Whether to load the pretrained weights. See `Model` for details.
             precision: The compute precision of the model. See `Model` for details.
             seed: Seed for the random weight initialization. See `Model` for details.
+            norm: Whether to apply the final normalization layer to all intermediate
+                features. Some models (e.g., BEiT, EVA, PE-spatial) only normalize after
+                pooling or not at all, so this option has no effect for them. Check
+                `has_final_norm` to find out whether it applies.
         """
-        super().__init__(pretrained=pretrained, precision=precision, seed=seed)
+        super().__init__(
+            pretrained=pretrained, precision=precision, seed=seed, norm=norm
+        )
 
         if name not in _SUPPORTED_MODELS:
             raise ValueError(f"Unsupported model: {name}")
@@ -466,6 +473,15 @@ class TimmModel(Model):
         return self._model.pretrained_cfg["input_size"][1]
 
     @property
+    def has_final_norm(self) -> bool:
+        """Whether the model has a final per-token normalization layer.
+
+        Models that normalize only after pooling (`fc_norm`, e.g. BEiT and EVA) or not
+        at all (e.g. PE-spatial) use an identity here, so `norm=True` has no effect.
+        """
+        return not isinstance(self._model.norm, torch.nn.Identity)
+
+    @property
     def token_layout(self) -> TokenLayout:
         """The static token layout of the model.
 
@@ -531,6 +547,7 @@ class TimmModel(Model):
             images,
             indices=indices,
             return_prefix_tokens=True,
+            norm=self.norm,
             stop_early=True,
             intermediates_only=True,
             output_fmt="NLC",

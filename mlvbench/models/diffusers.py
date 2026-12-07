@@ -37,6 +37,7 @@ class DiffusersModel(Model):
         pretrained: bool = True,
         precision: Literal["auto", "float32", "bfloat16"] = "auto",
         seed: int = 0,
+        norm: bool = False,
         timestep: float = 0.0,
     ):
         """Initialize the model.
@@ -49,11 +50,20 @@ class DiffusersModel(Model):
                 randomly initialized, so no pretrained weights are involved at all.
             precision: The compute precision of the model. See `Model` for details.
             seed: Seed for the random weight initialization. See `Model` for details.
+            norm: Not supported for DiT models, must be False.
             timestep: Denoising timestep in `[0, 1]` used for the forward pass. No noise
                 is added for `timestep=0` (default). For `timestep>0`, noise is added
                 following a linear schedule.
         """
-        super().__init__(pretrained=pretrained, precision=precision, seed=seed)
+        if norm:
+            raise NotImplementedError(
+                "norm=True is not supported for DiT models: the final norm is an adaLN "
+                "layer conditioned on the timestep and class embeddings."
+            )
+
+        super().__init__(
+            pretrained=pretrained, precision=precision, seed=seed, norm=norm
+        )
 
         if name not in _SUPPORTED_MODELS:
             raise ValueError(f"Unsupported model: {name}.")
@@ -131,6 +141,15 @@ class DiffusersModel(Model):
     def input_size(self) -> int:
         """The native input image resolution."""
         return int(self._name.rsplit("-", 1)[1])
+
+    @property
+    def has_final_norm(self) -> bool:
+        """Whether the model has a final per-token normalization layer.
+
+        DiT models end with an adaptive layer norm conditioned on the timestep and
+        class embeddings. Applying it to intermediate features is not supported.
+        """
+        return False
 
     @property
     def token_layout(self) -> TokenLayout:

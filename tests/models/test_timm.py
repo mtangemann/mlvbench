@@ -27,6 +27,12 @@ DYNAMIC_IMG_SIZE_MODELS = [
     "timm/deit_tiny_patch16_224.fb_in1k",              # deit.py
     "timm/vit_pe_core_tiny_patch16_384.fb",            # eva.py
 ]
+
+# Models that only normalize after pooling (fc_norm) or not at all.
+MODELS_WITHOUT_FINAL_NORM = [
+    "timm/beit_base_patch16_224.in22k_ft_in22k",       # beit.py, fc_norm only
+    "timm/vit_pe_spatial_tiny_patch16_512.fb",         # eva.py, no final norm
+]
 # fmt: on
 
 
@@ -66,3 +72,22 @@ def test_forward_features_supports_non_native_resolution(model_name: str, device
     num_tokens = grid_size[0] * grid_size[1]
     for layer in model.layer_names:
         assert features.patch(layer).shape == (1, num_tokens, model.embed_dim)
+
+
+@pytest.mark.parametrize("model_name", MODELS + MODELS_WITHOUT_FINAL_NORM)
+def test_norm_applies_final_norm_layer(model_name: str, device):
+    """`norm=True` applies the final norm, and is a no-op for models without one."""
+    model = build_model(model_name, pretrained=False, device=device)
+    normed = build_model(model_name, pretrained=False, device=device, norm=True)
+    assert model.has_final_norm == (model_name not in MODELS_WITHOUT_FINAL_NORM)
+
+    layer = model.layer_names[0]
+    with torch.no_grad():
+        image = torch.randn(1, 3, model.input_size, model.input_size, device=device)
+        raw = model.forward_features(image, layers=[layer])._tokens[layer]
+        normed_tokens = normed.forward_features(image, layers=[layer])._tokens[layer]
+        expected = model._model.norm(raw.to(model.dtype)).to(torch.float32)
+
+    torch.testing.assert_close(normed_tokens, expected)
+    if not model.has_final_norm:
+        torch.testing.assert_close(normed_tokens, raw)
