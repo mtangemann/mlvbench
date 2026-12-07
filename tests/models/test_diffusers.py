@@ -4,6 +4,7 @@ The shared adapter contract is covered in `test_all.py`. This module adds specif
 for models from the diffusers library.
 """
 
+import pytest
 import torch
 
 from mlvbench.models.diffusers import DiffusersModel
@@ -34,3 +35,9 @@ def test_forward_features_deterministic_at_t0(device):
         feat2 = model.forward_features(images, layers=[layer])._tokens[layer]
 
     assert torch.allclose(feat1, feat2)
+
+
+def test_norm_not_supported():
+    """DiT models have no plain final norm layer, so norm=True raises."""
+    with pytest.raises(NotImplementedError):
+        DiffusersModel("DiT-XL-2-256", norm=True)

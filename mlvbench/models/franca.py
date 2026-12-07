@@ -102,6 +102,7 @@ class FrancaModel(Model):
         pretrained: bool = True,
         precision: Literal["auto", "float32", "bfloat16"] = "auto",
         seed: int = 0,
+        norm: bool = False,
     ):
         """Initialize the model.
 
@@ -112,8 +113,12 @@ class FrancaModel(Model):
                 The torch.hub implementation of Franca doesn' support
             precision: The compute precision of the model. See `Model` for details.
             seed: Seed for the random weight initialization. See `Model` for details.
+            norm: Whether to apply the final normalization layer to all intermediate
+                features. See `Model` for details.
         """
-        super().__init__(pretrained=pretrained, precision=precision, seed=seed)
+        super().__init__(
+            pretrained=pretrained, precision=precision, seed=seed, norm=norm
+        )
 
         if name not in _SUPPORTED_MODELS:
             raise ValueError(f"Unsupported model: {name}")
@@ -191,6 +196,11 @@ class FrancaModel(Model):
         return 224
 
     @property
+    def has_final_norm(self) -> bool:
+        """Whether the model has a final per-token normalization layer."""
+        return not isinstance(self._model.norm, torch.nn.Identity)
+
+    @property
     def token_layout(self) -> TokenLayout:
         """The static token layout of the model.
 
@@ -231,9 +241,10 @@ class FrancaModel(Model):
 
         # get_intermediate_layers returns a (patch_tokens, class_token) pair per
         # requested block. The supported checkpoints have no register tokens, so the
-        # full sequence is simply [cls, patch] (see token_layout).
+        # full sequence is simply [cls, patch] (see token_layout). We pass norm
+        # explicitly because get_intermediate_layers defaults to norm=True.
         features = self._model.get_intermediate_layers(
-            images, layer_indices, return_class_token=True
+            images, layer_indices, return_class_token=True, norm=self.norm
         )
 
         tokens = {}

@@ -35,6 +35,7 @@ class Model(ABC, torch.nn.Module):
         pretrained: bool = True,
         precision: Literal["auto", "float32", "bfloat16"] = "auto",
         seed: int = 0,
+        norm: bool = False,
     ):
         """Initialize the model.
 
@@ -45,6 +46,9 @@ class Model(ABC, torch.nn.Module):
                 the loaded checkpoint, `"float32"` and `"bfloat16"` cast the weights to
                 the respective dtype.
             seed: Seed for the random weight initialization when `pretrained=False`.
+            norm: If True, apply the model's final normalization layer to all
+                intermediate features. Has no effect for models without a final
+                per-token normalization layer, see `has_final_norm`.
         """
         super().__init__()
         if precision not in ("auto", "float32", "bfloat16"):
@@ -55,6 +59,7 @@ class Model(ABC, torch.nn.Module):
         self._precision = precision
         self._pretrained = pretrained
         self._seed = seed
+        self._norm = norm
 
         self.probes: list[Probe] = []
 
@@ -127,6 +132,20 @@ class Model(ABC, torch.nn.Module):
         """
 
     @property
+    @abstractmethod
+    def has_final_norm(self) -> bool:
+        """Whether the model has a final per-token normalization layer.
+
+        This is the layer applied to the intermediate features when the model is built
+        with `norm=True`. If False, `norm=True` has no effect (or is not supported).
+        """
+
+    @property
+    def norm(self) -> bool:
+        """Whether the final normalization layer is applied to intermediate features."""
+        return self._norm
+
+    @property
     def precision(self) -> Literal["auto", "float32", "bfloat16"]:
         """The requested compute precision of the model."""
         return self._precision
@@ -159,6 +178,8 @@ class Model(ABC, torch.nn.Module):
             "precision": self.precision,
             "pretrained": self.pretrained,
             "seed": self.seed,
+            "norm": self.norm,
+            "has_final_norm": self.has_final_norm,
         }
 
     def config(self) -> dict[str, Any]:
@@ -169,10 +190,9 @@ class Model(ABC, torch.nn.Module):
         [`Model.save`][mlvbench.models.Model.save] persists so that a saved model can be
         restored with [`load_model`][mlvbench.models.load_model].
 
-        The base implementation captures `name`, `precision`, `pretrained` and `seed`.
-        Adapters with extra constructor options should override this and
-        extend the returned mapping, so that those options survive a save/load
-        round-trip:
+        The base implementation captures `name`, `precision`, `pretrained`, `seed` and
+        `norm`. Adapters with extra constructor options should override this and extend
+        the returned mapping, so that those options survive a save/load round-trip:
 
         ```python
         def config(self) -> dict[str, Any]:
@@ -184,6 +204,7 @@ class Model(ABC, torch.nn.Module):
             "pretrained": self.pretrained,
             "precision": self.precision,
             "seed": self.seed,
+            "norm": self.norm,
         }
 
     @property

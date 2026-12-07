@@ -50,6 +50,7 @@ class WebSSLModel(Model):
         pretrained: bool = True,
         precision: Literal["auto", "float32", "bfloat16"] = "auto",
         seed: int = 0,
+        norm: bool = False,
     ):
         """Initialize the model.
 
@@ -59,8 +60,12 @@ class WebSSLModel(Model):
             precision: The compute precision of the model. See `Model` for details.
             pretrained: Whether to load the pretrained weights. See `Model` for details.
             seed: Seed for the random weight initialization. See `Model` for details.
+            norm: Whether to apply the final normalization layer to all intermediate
+                features. See `Model` for details.
         """
-        super().__init__(pretrained=pretrained, precision=precision, seed=seed)
+        super().__init__(
+            pretrained=pretrained, precision=precision, seed=seed, norm=norm
+        )
 
         if name not in _SUPPORTED_MODELS:
             raise ValueError(f"Unsupported model: {name}")
@@ -133,6 +138,11 @@ class WebSSLModel(Model):
         return self._model.config.image_size
 
     @property
+    def has_final_norm(self) -> bool:
+        """Whether the model has a final per-token normalization layer."""
+        return True
+
+    @property
     def token_layout(self) -> TokenLayout:
         """The static token layout of the model.
 
@@ -178,11 +188,13 @@ class WebSSLModel(Model):
 
         # output.hidden_states is a list of one entry per layer plus the embedding
         # output at index 0. We thus need to add 1 to the layer indices to get the
-        # correct hidden state.
-        tokens = {
-            f"encoder.layer.{index}": output.hidden_states[index + 1].to(torch.float32)
-            for index in layer_indices
-        }
+        # correct hidden state. The hidden states are taken before the final layernorm.
+        tokens = {}
+        for index in layer_indices:
+            hidden_state = output.hidden_states[index + 1]
+            if self.norm:
+                hidden_state = self._model.layernorm(hidden_state)
+            tokens[f"encoder.layer.{index}"] = hidden_state.to(torch.float32)
 
         layout = TokenLayout(prefix=self.token_layout.prefix, grid_size=grid_size)
         return Features(tokens, layout)

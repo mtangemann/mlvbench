@@ -176,6 +176,9 @@ def test_metadata(provider: Provider):
     assert model.patch_size > 0
     assert model.input_size > 0
     assert model.num_parameters > 0
+    assert isinstance(model.has_final_norm, bool)
+    assert info["has_final_norm"] == model.has_final_norm
+    assert info["norm"] is False
 
     # The static token layout is queryable without a forward pass: grid_size is unknown
     # and the group names are exposed both directly and via info().
@@ -191,6 +194,7 @@ def test_metadata(provider: Provider):
     assert config["precision"] == model.precision
     assert config["pretrained"] is True
     assert config["seed"] == 0
+    assert config["norm"] is False
 
 
 # -------------------------------------------------------------------------------------
@@ -329,3 +333,31 @@ def test_forward_features_supports_non_native_resolution(
     num_tokens = grid_size[0] * grid_size[1]
     for layer in model.layer_names:
         assert features.patch(layer).shape == (1, num_tokens, model.embed_dim)
+
+
+def test_forward_features_norm(provider: Provider, device: torch.device):
+    """`norm=True` changes the features if the model has a final norm layer."""
+    model = _build_model_for_forward(provider, device)
+    if not model.has_final_norm:
+        pytest.skip(f"{provider.example} has no final norm layer.")
+
+    normed = build_model(
+        provider.example, precision=model.precision, device=device, norm=True
+    )
+    assert normed.norm is True
+    assert normed.config()["norm"] is True
+
+    image = torch.randint(
+        0,
+        256,
+        (1, 3, model.input_size, model.input_size),
+        dtype=torch.uint8,
+        device=device,
+    )
+    layer = model.layer_names[0]
+    with torch.no_grad():
+        patch = model.forward_features(image, layers=[layer]).patch(layer)
+        normed_patch = normed.forward_features(image, layers=[layer]).patch(layer)
+
+    assert normed_patch.shape == patch.shape
+    assert not torch.allclose(normed_patch, patch)
