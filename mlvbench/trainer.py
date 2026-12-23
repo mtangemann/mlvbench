@@ -553,6 +553,9 @@ class ProbeTrainer:
                 shuffle=shuffle,
                 num_workers=num_workers,
                 persistent_workers=num_workers > 0,
+                # With "forkserver" (the default on Linux since Python 3.14), workers
+                # are not children of this process and keep running if it gets killed.
+                multiprocessing_context="fork" if num_workers > 0 else None,
             )
             dataloader = _ToDevice(dataloader, device=device)
 

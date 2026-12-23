@@ -1,6 +1,7 @@
 """Tests for the probe trainer."""
 
 import math
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -151,3 +152,27 @@ def test_unknown_lr_schedule():
     """Unknown schedules are rejected when creating the trainer."""
     with pytest.raises(ValueError, match="schedule"):
         _build_trainer(lr_schedule="unknown")
+
+
+class _ParentProcessDataset(torch.utils.data.Dataset):
+    """Return the id of the parent of the process that loads the sample."""
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int) -> dict:
+        return {"parent": torch.tensor(os.getppid())}
+
+
+def test_dataloader_workers_are_children_of_main_process():
+    """Otherwise workers keep running when the main process is killed."""
+    dataloader = ProbeTrainer._build_dataloader(
+        _ParentProcessDataset(), batch_size=1, num_workers=1
+    )
+    assert [batch["parent"].item() for batch in dataloader] == [os.getpid()] * 2
+
+
+def test_dataloader_without_workers():
+    """Data can be loaded in the main process."""
+    dataloader = ProbeTrainer._build_dataloader(_ParentProcessDataset(), batch_size=1)
+    assert len(list(dataloader)) == 2
