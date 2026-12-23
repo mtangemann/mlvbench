@@ -1,0 +1,153 @@
+"""Tests for the probe trainer."""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from mlvbench.models import Features, TokenLayout
+from mlvbench.trainer import ProbeTrainer
+
+
+def _build_trainer(**kwargs) -> ProbeTrainer:
+    kwargs = {"batch_size": 2, "max_steps": 10, **kwargs}
+    return ProbeTrainer(
+        train_dataset=None,
+        val_dataset=None,
+        task="binary_segmentation",
+        probe="linear",
+        **kwargs,
+    )
+
+
+def _record_lrs(trainer: ProbeTrainer) -> list[list[float]]:
+    """Return the learning rates used at each optimizer step, one list per probe."""
+    return [[group["lr"] for group in groups] for groups in _record_groups(trainer)]
+
+
+def _record_groups(trainer: ProbeTrainer) -> list[list[dict]]:
+    """Return the optimizer settings at each optimizer step, one list per probe."""
+    model = SimpleNamespace(embed_dim=4, device=torch.device("cpu"))
+    layout = TokenLayout(grid_size=(3, 3))
+    features = Features({"block.0": torch.randn(2, 9, 4)}, layout)
+    target = torch.ones(2, 9, 1)
+
+    groups = []
+    for probe in trainer._setup_probes(model, ["block.0"]):
+        probe_groups = []
+        probe.optimizer.register_step_pre_hook(
+            lambda optimizer, args, kwargs, records=probe_groups: records.append(
+                dict(optimizer.param_groups[0])
+            )
+        )
+        accumulation_steps = trainer.gradient_accumulation_steps
+        for batch_index in range(trainer.max_steps * accumulation_steps):
+            step_optimizer = (batch_index + 1) % accumulation_steps == 0
+            probe.update(features, target, None, step_optimizer)
+        groups.append(probe_groups)
+    return groups
+
+
+def test_lr_is_constant_by_default():
+    """Without further options, the learning rate does not change."""
+    (lrs,) = _record_lrs(_build_trainer(lr=0.1))
+    assert lrs == [0.1] * 10
+
+
+def test_warmup_with_constant_schedule():
+    """The learning rate increases linearly and stays at the base value."""
+    (lrs,) = _record_lrs(_build_trainer(lr=0.1, warmup_steps=4))
+    assert lrs == pytest.approx([0.025, 0.05, 0.075] + [0.1] * 7)
+
+
+def test_cosine_schedule():
+    """The learning rate follows a half cosine over all training steps."""
+    (lrs,) = _record_lrs(_build_trainer(lr=0.1, lr_schedule="cosine"))
+    expected = [0.05 * (1 + math.cos(math.pi * step / 10)) for step in range(10)]
+    assert lrs == pytest.approx(expected)
+
+
+def test_cosine_schedule_with_warmup():
+    """The cosine decay starts after the warmup and ends at max_steps."""
+    trainer = _build_trainer(lr=0.1, lr_schedule="cosine", warmup_steps=2)
+    (lrs,) = _record_lrs(trainer)
+    decay = [0.05 * (1 + math.cos(math.pi * step / 8)) for step in range(8)]
+    assert lrs == pytest.approx([0.05, 0.1] + decay)
+
+
+def test_schedule_counts_optimizer_steps():
+    """Gradient accumulation does not affect the schedule."""
+    options = {"lr": 0.1, "lr_schedule": "cosine", "warmup_steps": 2}
+    expected = _record_lrs(_build_trainer(**options))
+    actual = _record_lrs(_build_trainer(**options, effective_batch_size=6))
+    assert actual == expected
+
+
+def test_schedule_scales_base_lr_of_each_probe():
+    """Each probe of a sweep is scheduled relative to its own learning rate."""
+    trainer = _build_trainer(lr=[0.1, 0.01], lr_schedule="cosine", warmup_steps=2)
+    first, second = _record_lrs(trainer)
+    assert first == pytest.approx([10 * lr for lr in second])
+
+
+def test_onecycle_schedule():
+    """The onecycle schedule uses the PyTorch defaults for each base learning rate."""
+    trainer = _build_trainer(
+        lr=[0.1, 0.01], lr_schedule="onecycle", max_steps=30, betas=(0.9, 0.99)
+    )
+    for max_lr, groups in zip([0.1, 0.01], _record_groups(trainer), strict=True):
+        lrs = [group["lr"] for group in groups]
+        assert len(lrs) == 30
+        assert lrs[0] == pytest.approx(max_lr / 25)
+        assert lrs[8] == pytest.approx(max(lrs)) == pytest.approx(max_lr)
+        assert lrs[-1] == pytest.approx(max_lr / 25 / 1e4)
+
+        beta1, beta2 = zip(*[group["betas"] for group in groups], strict=True)
+        assert [beta1[0], beta1[8], beta1[-1]] == pytest.approx([0.95, 0.85, 0.95])
+        assert set(beta2) == {0.99}
+
+
+@pytest.mark.parametrize("schedule", ["constant", "cosine", "onecycle"])
+@pytest.mark.parametrize("warmup_steps", [2, 5, 9])
+def test_warmup_ends_at_same_step_for_all_schedules(schedule, warmup_steps):
+    """The base learning rate is first reached at the last warmup step."""
+    trainer = _build_trainer(lr=0.1, lr_schedule=schedule, warmup_steps=warmup_steps)
+    (lrs,) = _record_lrs(trainer)
+    assert lrs[warmup_steps - 1] == pytest.approx(0.1)
+    assert all(lr < 0.099 for lr in lrs[: warmup_steps - 1])
+
+
+def test_onecycle_schedule_without_warmup():
+    """Setting warmup_steps to 0 leaves only the decay phase."""
+    trainer = _build_trainer(lr=0.1, lr_schedule="onecycle", warmup_steps=0)
+    (lrs,) = _record_lrs(trainer)
+    assert lrs[0] == pytest.approx(0.1, rel=0.05)
+    assert lrs == sorted(lrs, reverse=True)
+
+
+def test_onecycle_schedule_rejects_single_warmup_step():
+    """OneCycleLR does not support a warmup phase with a single step."""
+    with pytest.raises(ValueError, match="at least 2 warmup steps"):
+        _build_trainer(lr_schedule="onecycle", warmup_steps=1)
+
+
+@pytest.mark.parametrize("max_steps", [1, 2, 3, 4, 5])
+def test_onecycle_schedule_supports_short_training(max_steps):
+    """The onecycle schedule works for very short (debug) runs."""
+    trainer = _build_trainer(lr_schedule="onecycle", max_steps=max_steps)
+    (lrs,) = _record_lrs(trainer)
+    assert len(lrs) == max_steps
+
+
+@pytest.mark.parametrize("warmup_steps", [-1, 10, 11])
+def test_invalid_warmup_steps(warmup_steps):
+    """The warmup must be shorter than the training."""
+    with pytest.raises(ValueError, match="warmup_steps"):
+        _build_trainer(warmup_steps=warmup_steps)
+
+
+def test_unknown_lr_schedule():
+    """Unknown schedules are rejected when creating the trainer."""
+    with pytest.raises(ValueError, match="schedule"):
+        _build_trainer(lr_schedule="unknown")
