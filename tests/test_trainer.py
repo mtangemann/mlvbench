@@ -8,16 +8,16 @@ import pytest
 import torch
 
 from mlvbench.models import Features, TokenLayout
+from mlvbench.probes import Probe
 from mlvbench.trainer import ProbeTrainer
 
 
 def _build_trainer(**kwargs) -> ProbeTrainer:
-    kwargs = {"batch_size": 2, "max_steps": 10, **kwargs}
+    kwargs = {"probe": "linear", "batch_size": 2, "max_steps": 10, **kwargs}
     return ProbeTrainer(
         train_dataset=None,
         val_dataset=None,
         task="binary_segmentation",
-        probe="linear",
         **kwargs,
     )
 
@@ -152,6 +152,67 @@ def test_unknown_lr_schedule():
     """Unknown schedules are rejected when creating the trainer."""
     with pytest.raises(ValueError, match="schedule"):
         _build_trainer(lr_schedule="unknown")
+
+
+class _ProbeWithoutBias(Probe):
+    """Custom probe that does not accept a `bias` argument."""
+
+    name = "without_bias"
+
+    def __init__(self, layer, input_dim, scale=1.0, metadata=None):
+        super().__init__(layer, input_dim, metadata=metadata)
+        self.scale = scale
+        self.projection = torch.nn.Linear(input_dim, 1, bias=False)
+
+    def forward(self, features):
+        return self.scale * self.projection(self.select_features(features))
+
+    def serialize(self):
+        raise NotImplementedError
+
+
+def _setup_probes(**kwargs) -> list[Probe]:
+    """Return the probes set up by a trainer with the given options."""
+    model = SimpleNamespace(embed_dim=4, device=torch.device("cpu"))
+    probes = _build_trainer(**kwargs)._setup_probes(model, ["block.0"])
+    return [probe.probe for probe in probes]
+
+
+def test_linear_probe_uses_scalar_bias_by_default():
+    """Without `probe_kwargs`, the defaults of the probe type are used."""
+    (probe,) = _setup_probes()
+    assert probe.bias_type == "scalar"
+
+
+def test_probe_kwargs_are_passed_to_probe():
+    """The probe can be configured via `probe_kwargs`."""
+    (probe,) = _setup_probes(probe_kwargs={"bias": "spatial", "num_patches": 9})
+    assert probe.bias_type == "spatial"
+    assert probe.bias.shape == (9, 1)
+
+
+@pytest.mark.parametrize(
+    ("probe_kwargs", "scale"), [(None, 1.0), ({"scale": 2.0}, 2.0)]
+)
+def test_custom_probe_without_bias_argument(probe_kwargs, scale):
+    """Custom probes only receive the arguments given by the user."""
+    (probe,) = _setup_probes(
+        probe="custom",
+        probe_types={"custom": _ProbeWithoutBias},
+        probe_kwargs=probe_kwargs,
+    )
+    assert isinstance(probe, _ProbeWithoutBias)
+    assert probe.scale == scale
+
+
+def test_probes_do_not_share_bias_tensor():
+    """Each probe trains its own copy of a bias given as tensor."""
+    bias = torch.zeros(9, 1)
+    first, second = _setup_probes(lr=[0.1, 0.01], probe_kwargs={"bias": bias})
+    with torch.no_grad():
+        first.bias.add_(1.0)
+    assert torch.equal(second.bias, torch.zeros(9, 1))
+    assert torch.equal(bias, torch.zeros(9, 1))
 
 
 class _ParentProcessDataset(torch.utils.data.Dataset):

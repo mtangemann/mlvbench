@@ -167,7 +167,9 @@ class LinearProbe(Probe):
 
         if isinstance(bias, torch.Tensor):
             self.bias_type = "spatial"
-            self.bias = nn.Parameter(bias)
+            # Copy the tensor, otherwise training would modify it in place and probes
+            # initialized from the same tensor would share their bias.
+            self.bias = nn.Parameter(bias.detach().clone())
 
         elif bias == "spatial":
             if num_patches is None:

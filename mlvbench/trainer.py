@@ -82,6 +82,7 @@ class ProbeTrainer:
         log_every_n_steps: int = 50,
         enable_throughput_monitor: bool = True,
         probe_types: dict[str, type[Probe]] | None = None,
+        probe_kwargs: dict[str, Any] | None = None,
     ):
         """Initialize the trainer.
 
@@ -143,6 +144,9 @@ class ProbeTrainer:
                 [`ThroughputMonitor`][mlvbench.monitoring.ThroughputMonitor]).
             probe_types: Optional mapping of custom probe type names to `Probe`
                 subclasses, merged with the built-in types.
+            probe_kwargs: Additional keyword arguments passed to the constructor of
+                every probe, e.g. `{"bias": "spatial", "num_patches": 256}` for the
+                linear probe. If None, the defaults of the probe type are used.
         """
         if effective_batch_size is None:
             effective_batch_size = batch_size
@@ -191,6 +195,7 @@ class ProbeTrainer:
         self.log_every_n_steps: int = log_every_n_steps
         self.enable_throughput_monitor: bool = enable_throughput_monitor
         self.probe_types: dict[str, type[Probe]] = probe_types or dict()
+        self.probe_kwargs: dict[str, Any] = probe_kwargs or dict()
 
         torch.backends.cudnn.benchmark = True
         torch.set_float32_matmul_precision("high")
@@ -503,9 +508,9 @@ class ProbeTrainer:
                         self.probe,
                         layer,
                         model.embed_dim,
-                        bias="scalar",
                         metadata=metadata,
                         probe_types=self.probe_types,
+                        **self.probe_kwargs,
                     ).to(model.device)
                     probes.append(
                         _ProbeWithTrainingState(
