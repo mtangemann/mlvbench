@@ -70,6 +70,7 @@ class ProbeTrainer:
         optimizer: Literal["adamw", "adam"] = "adamw",
         lr: float | list[float] = 1e-3,
         weight_decay: float | list[float] = 0.0,
+        clip_grad: float | None = None,
         early_stopping_patience: int | None = None,
         effective_batch_size: int | None = None,
         num_workers: int = 0,
@@ -98,6 +99,9 @@ class ProbeTrainer:
             weight_decay: The weight decay value(s) to use. If a list, different probes
                 are trained for each weight decay value and the best configuration per
                 layer is selected based on the validation loss.
+            clip_grad: Clip the gradients to this maximum L2 norm before each optimizer
+                step. The norm is computed for each probe separately, after gradient
+                accumulation. If None, gradients are not clipped.
             early_stopping_patience: If set, enable early stopping based on validation
                 loss. The best probe state per layer is tracked and restored before the
                 final evaluation, and training terminates once every layer has gone
@@ -126,6 +130,8 @@ class ProbeTrainer:
                 f"Effective batch size {effective_batch_size} is not a multiple " +
                 f"of the actual batch size {batch_size}"
             )
+        if clip_grad is not None and clip_grad <= 0:
+            raise ValueError(f"clip_grad must be positive, got {clip_grad}")
 
         self.train_dataset: Dataset = train_dataset
         self.val_dataset: Dataset = val_dataset
@@ -140,6 +146,7 @@ class ProbeTrainer:
             if isinstance(weight_decay, (int, float))
             else list(weight_decay)
         )
+        self.clip_grad: float | None = clip_grad
         self.early_stopping_patience: int | None = early_stopping_patience
         self.gradient_accumulation_steps: int = effective_batch_size // batch_size
         self.num_workers: int = num_workers
@@ -470,6 +477,7 @@ class ProbeTrainer:
                             optimizer=self.optimizer,
                             lr=lr,
                             weight_decay=weight_decay,
+                            clip_grad=self.clip_grad,
                             gradient_accumulation_steps=self.gradient_accumulation_steps,
                             early_stopping_patience=self.early_stopping_patience,
                         )
@@ -614,6 +622,7 @@ class _ProbeWithTrainingState:
         optimizer: Literal["adamw", "adam"],
         lr: float,
         weight_decay: float,
+        clip_grad: float | None = None,
         gradient_accumulation_steps: int = 1,
         early_stopping_patience: int | None = None,
     ):
@@ -625,6 +634,8 @@ class _ProbeWithTrainingState:
             optimizer: Optimizer for the probe parameters ("adamw" or "adam").
             lr: Learning rate for the optimizer.
             weight_decay: Weight decay for the optimizer.
+            clip_grad: Maximum L2 norm of the probe gradients. If None, gradients are
+                not clipped.
             gradient_accumulation_steps: Number of gradient accumulation steps.
             early_stopping_patience: Number of validation rounds without improvement
                 before stopping early.
@@ -634,6 +645,7 @@ class _ProbeWithTrainingState:
         self.optimizer: torch.optim.Optimizer = _build_optimizer(
             probe, optimizer, lr, weight_decay
         )
+        self.clip_grad: float | None = clip_grad
         self.gradient_accumulation_steps: int = gradient_accumulation_steps
         self.early_stopping_patience: int | None = early_stopping_patience
 
@@ -685,6 +697,8 @@ class _ProbeWithTrainingState:
         self.loss_current_step += loss.item()
 
         if step_optimizer:
+            if self.clip_grad is not None:
+                torch.nn.utils.clip_grad_norm_(self.probe.parameters(), self.clip_grad)
             self.optimizer.step()
             self.optimizer.zero_grad()
             self.loss_last_step = self.loss_current_step
