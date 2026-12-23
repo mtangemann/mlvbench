@@ -36,6 +36,7 @@ options that allow customizing the training process.
 """
 
 import logging
+import math
 import time
 from collections.abc import Generator, Iterable
 from pathlib import Path
@@ -72,6 +73,8 @@ class ProbeTrainer:
         weight_decay: float | list[float] = 0.0,
         betas: tuple[float, float] = (0.9, 0.999),
         clip_grad: float | None = None,
+        lr_schedule: Literal["constant", "cosine", "onecycle"] = "constant",
+        warmup_steps: int | None = None,
         early_stopping_patience: int | None = None,
         effective_batch_size: int | None = None,
         num_workers: int = 0,
@@ -106,6 +109,20 @@ class ProbeTrainer:
             clip_grad: Clip the gradients to this maximum L2 norm before each optimizer
                 step. The norm is computed for each probe separately, after gradient
                 accumulation. If None, gradients are not clipped.
+            lr_schedule: The learning rate schedule. "constant" keeps the learning rate
+                fixed, "cosine" decays it to zero over `max_steps` following a half
+                cosine. "onecycle" uses PyTorch's `OneCycleLR` with `lr` as the maximum
+                learning rate and default options except for the warmup length. This
+                also cycles beta1, overriding the first value of `betas`. All schedules
+                scale the base learning rate of each probe, so they can be combined with
+                multiple values for `lr`. Note that the decay is not completed if
+                training is terminated by early stopping.
+            warmup_steps: Number of training steps until the learning rate reaches its
+                base value, counting towards `max_steps`. The increase is linear for the
+                "constant" and "cosine" schedules, and follows a half cosine for
+                "onecycle". Set to 0 to disable warmup. If None, the default of the
+                schedule is used: 30% of `max_steps` for "onecycle", and no warmup
+                otherwise.
             early_stopping_patience: If set, enable early stopping based on validation
                 loss. The best probe state per layer is tracked and restored before the
                 final evaluation, and training terminates once every layer has gone
@@ -136,6 +153,19 @@ class ProbeTrainer:
             )
         if clip_grad is not None and clip_grad <= 0:
             raise ValueError(f"clip_grad must be positive, got {clip_grad}")
+        if lr_schedule not in ("constant", "cosine", "onecycle"):
+            raise ValueError(f"Unknown learning rate schedule: {lr_schedule}")
+        if warmup_steps and not 0 < warmup_steps < max_steps:
+            raise ValueError(
+                "warmup_steps must be non-negative and smaller than max_steps " +
+                f"({max_steps}), got {warmup_steps}"
+            )
+        if lr_schedule == "onecycle" and warmup_steps == 1:
+            # OneCycleLR divides by the length of the warmup phase, which is zero here.
+            raise ValueError(
+                "The onecycle schedule requires at least 2 warmup steps, or 0 to " +
+                "disable warmup"
+            )
 
         self.train_dataset: Dataset = train_dataset
         self.val_dataset: Dataset = val_dataset
@@ -152,6 +182,8 @@ class ProbeTrainer:
         )
         self.betas: tuple[float, float] = betas
         self.clip_grad: float | None = clip_grad
+        self.lr_schedule: Literal["constant", "cosine", "onecycle"] = lr_schedule
+        self.warmup_steps: int | None = warmup_steps
         self.early_stopping_patience: int | None = early_stopping_patience
         self.gradient_accumulation_steps: int = effective_batch_size // batch_size
         self.num_workers: int = num_workers
@@ -482,8 +514,11 @@ class ProbeTrainer:
                             optimizer=self.optimizer,
                             lr=lr,
                             weight_decay=weight_decay,
+                            max_steps=self.max_steps,
                             betas=self.betas,
                             clip_grad=self.clip_grad,
+                            lr_schedule=self.lr_schedule,
+                            warmup_steps=self.warmup_steps,
                             gradient_accumulation_steps=self.gradient_accumulation_steps,
                             early_stopping_patience=self.early_stopping_patience,
                         )
@@ -616,9 +651,9 @@ class _ProbeWithTrainingState:
     """Probe with transient training state.
 
     The ProbeTrainer fits multiple probes simultaneously in order to reuse the extracted
-    features. This class holds the optimizer, loss bookkeeping, and best-state tracking
-    needed for each individual probe. This information is only used during training, all
-    output information is stored the actual probe.
+    features. This class holds the optimizer, learning rate scheduler, loss bookkeeping,
+    and best-state tracking needed for each individual probe. This information is only
+    used during training, all output information is stored the actual probe.
     """
 
     def __init__(
@@ -628,8 +663,11 @@ class _ProbeWithTrainingState:
         optimizer: Literal["adamw", "adam"],
         lr: float,
         weight_decay: float,
+        max_steps: int,
         betas: tuple[float, float] = (0.9, 0.999),
         clip_grad: float | None = None,
+        lr_schedule: Literal["constant", "cosine", "onecycle"] = "constant",
+        warmup_steps: int | None = None,
         gradient_accumulation_steps: int = 1,
         early_stopping_patience: int | None = None,
     ):
@@ -639,11 +677,16 @@ class _ProbeWithTrainingState:
             probe: The probe to train. The metadata is expected to carry a `step` key.
             criterion: Loss function to use for training.
             optimizer: Optimizer for the probe parameters ("adamw" or "adam").
-            lr: Learning rate for the optimizer.
+            lr: Base learning rate for the optimizer.
             weight_decay: Weight decay for the optimizer.
+            max_steps: Maximum number of optimizer steps, used as the horizon of the
+                learning rate schedule.
             betas: Beta coefficients for the optimizer.
             clip_grad: Maximum L2 norm of the probe gradients. If None, gradients are
                 not clipped.
+            lr_schedule: Learning rate schedule ("constant", "cosine" or "onecycle").
+            warmup_steps: Number of optimizer steps for the warmup. If None, the default
+                of the schedule is used.
             gradient_accumulation_steps: Number of gradient accumulation steps.
             early_stopping_patience: Number of validation rounds without improvement
                 before stopping early.
@@ -652,6 +695,9 @@ class _ProbeWithTrainingState:
         self.criterion: torch.nn.Module = criterion
         self.optimizer: torch.optim.Optimizer = _build_optimizer(
             probe, optimizer, lr, weight_decay, betas
+        )
+        self.lr_scheduler: torch.optim.lr_scheduler.LRScheduler = _build_lr_scheduler(
+            self.optimizer, lr_schedule, warmup_steps, max_steps
         )
         self.clip_grad: float | None = clip_grad
         self.gradient_accumulation_steps: int = gradient_accumulation_steps
@@ -708,6 +754,7 @@ class _ProbeWithTrainingState:
             if self.clip_grad is not None:
                 torch.nn.utils.clip_grad_norm_(self.probe.parameters(), self.clip_grad)
             self.optimizer.step()
+            self.lr_scheduler.step()
             self.optimizer.zero_grad()
             self.loss_last_step = self.loss_current_step
             self.loss_current_step = 0.0
@@ -792,3 +839,41 @@ def _build_optimizer(
         )
     else:
         raise ValueError(f"Unknown optimizer: {optimizer}")
+
+
+def _build_lr_scheduler(
+    optimizer: torch.optim.Optimizer,
+    schedule: str,
+    warmup_steps: int | None,
+    max_steps: int,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    """Build the learning rate scheduler for an optimizer.
+
+    The scheduler must be stepped once after each optimizer step.
+    """
+    if schedule == "onecycle":
+        options = {}
+        if warmup_steps is not None:
+            options["pct_start"] = warmup_steps / max_steps
+        return torch.optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr=optimizer.defaults["lr"],
+            total_steps=max_steps,
+            **options,
+        )
+
+    if schedule not in ("constant", "cosine"):
+        raise ValueError(f"Unknown learning rate schedule: {schedule}")
+
+    warmup_steps = warmup_steps or 0
+
+    def factor(step: int) -> float:
+        if step < warmup_steps:
+            # Start above zero, otherwise the first step would have no effect.
+            return (step + 1) / warmup_steps
+        if schedule == "constant":
+            return 1.0
+        progress = (step - warmup_steps) / (max_steps - warmup_steps)
+        return 0.5 * (1 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
