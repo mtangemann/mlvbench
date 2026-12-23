@@ -70,6 +70,7 @@ class ProbeTrainer:
         optimizer: Literal["adamw", "adam"] = "adamw",
         lr: float | list[float] = 1e-3,
         weight_decay: float | list[float] = 0.0,
+        betas: tuple[float, float] = (0.9, 0.999),
         clip_grad: float | None = None,
         early_stopping_patience: int | None = None,
         effective_batch_size: int | None = None,
@@ -99,6 +100,9 @@ class ProbeTrainer:
             weight_decay: The weight decay value(s) to use. If a list, different probes
                 are trained for each weight decay value and the best configuration per
                 layer is selected based on the validation loss.
+            betas: The beta coefficients of the Adam/AdamW optimizer, used for
+                the running averages of the gradient and its square. Defaults to the
+                PyTorch default.
             clip_grad: Clip the gradients to this maximum L2 norm before each optimizer
                 step. The norm is computed for each probe separately, after gradient
                 accumulation. If None, gradients are not clipped.
@@ -146,6 +150,7 @@ class ProbeTrainer:
             if isinstance(weight_decay, (int, float))
             else list(weight_decay)
         )
+        self.betas: tuple[float, float] = betas
         self.clip_grad: float | None = clip_grad
         self.early_stopping_patience: int | None = early_stopping_patience
         self.gradient_accumulation_steps: int = effective_batch_size // batch_size
@@ -477,6 +482,7 @@ class ProbeTrainer:
                             optimizer=self.optimizer,
                             lr=lr,
                             weight_decay=weight_decay,
+                            betas=self.betas,
                             clip_grad=self.clip_grad,
                             gradient_accumulation_steps=self.gradient_accumulation_steps,
                             early_stopping_patience=self.early_stopping_patience,
@@ -622,6 +628,7 @@ class _ProbeWithTrainingState:
         optimizer: Literal["adamw", "adam"],
         lr: float,
         weight_decay: float,
+        betas: tuple[float, float] = (0.9, 0.999),
         clip_grad: float | None = None,
         gradient_accumulation_steps: int = 1,
         early_stopping_patience: int | None = None,
@@ -634,6 +641,7 @@ class _ProbeWithTrainingState:
             optimizer: Optimizer for the probe parameters ("adamw" or "adam").
             lr: Learning rate for the optimizer.
             weight_decay: Weight decay for the optimizer.
+            betas: Beta coefficients for the optimizer.
             clip_grad: Maximum L2 norm of the probe gradients. If None, gradients are
                 not clipped.
             gradient_accumulation_steps: Number of gradient accumulation steps.
@@ -643,7 +651,7 @@ class _ProbeWithTrainingState:
         self.probe: Probe = probe
         self.criterion: torch.nn.Module = criterion
         self.optimizer: torch.optim.Optimizer = _build_optimizer(
-            probe, optimizer, lr, weight_decay
+            probe, optimizer, lr, weight_decay, betas
         )
         self.clip_grad: float | None = clip_grad
         self.gradient_accumulation_steps: int = gradient_accumulation_steps
@@ -771,11 +779,16 @@ def _build_optimizer(
     optimizer: str,
     lr: float,
     weight_decay: float,
+    betas: tuple[float, float],
 ) -> torch.optim.Optimizer:
     """Build the optimizer for a probe."""
     if optimizer == "adamw":
-        return torch.optim.AdamW(probe.parameters(), lr=lr, weight_decay=weight_decay)
+        return torch.optim.AdamW(
+            probe.parameters(), lr=lr, betas=betas, weight_decay=weight_decay
+        )
     elif optimizer == "adam":
-        return torch.optim.Adam(probe.parameters(), lr=lr, weight_decay=weight_decay)
+        return torch.optim.Adam(
+            probe.parameters(), lr=lr, betas=betas, weight_decay=weight_decay
+        )
     else:
         raise ValueError(f"Unknown optimizer: {optimizer}")
