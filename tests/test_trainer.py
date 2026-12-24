@@ -215,6 +215,49 @@ def test_probes_do_not_share_bias_tensor():
     assert torch.equal(bias, torch.zeros(9, 1))
 
 
+def test_probe_seed_determines_initialization():
+    """The initial weights are reproducible given the seed."""
+    (first,) = _setup_probes(probe_seed=1)
+    (second,) = _setup_probes(probe_seed=1)
+    (other,) = _setup_probes(probe_seed=2)
+    assert torch.equal(first.projection.weight, second.projection.weight)
+    assert torch.equal(first.projection.bias, second.projection.bias)
+    assert not torch.equal(first.projection.weight, other.projection.weight)
+
+
+def test_all_probes_have_same_initialization():
+    """The initialization does not depend on the other probes that are fitted."""
+    first, second = _setup_probes(lr=[0.1, 0.01], probe_seed=0)
+    assert torch.equal(first.projection.weight, second.projection.weight)
+
+
+def test_probe_seed_does_not_affect_global_rng():
+    """Setting up probes leaves the global random state untouched."""
+    state = torch.get_rng_state()
+    _setup_probes(probe_seed=0)
+    assert torch.equal(torch.get_rng_state(), state)
+
+
+def test_random_probe_seed_is_reported(caplog):
+    """Without a seed, the warning allows reproducing the initialization."""
+    trainer = _build_trainer()
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert str(trainer.probe_seed) in record.getMessage()
+
+    model = SimpleNamespace(embed_dim=4, device=torch.device("cpu"))
+    (actual,) = trainer._setup_probes(model, ["block.0"])
+    (expected,) = _setup_probes(probe_seed=trainer.probe_seed)
+    assert torch.equal(actual.probe.projection.weight, expected.projection.weight)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_no_warning_with_probe_seed(caplog, seed):
+    """Explicit seeds are used as given."""
+    assert _build_trainer(probe_seed=seed).probe_seed == seed
+    assert not caplog.records
+
+
 class _ParentProcessDataset(torch.utils.data.Dataset):
     """Return the id of the parent of the process that loads the sample."""
 

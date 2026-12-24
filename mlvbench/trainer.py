@@ -83,6 +83,7 @@ class ProbeTrainer:
         enable_throughput_monitor: bool = True,
         probe_types: dict[str, type[Probe]] | None = None,
         probe_kwargs: dict[str, Any] | None = None,
+        probe_seed: int | None = None,
     ):
         """Initialize the trainer.
 
@@ -147,6 +148,11 @@ class ProbeTrainer:
             probe_kwargs: Additional keyword arguments passed to the constructor of
                 every probe, e.g. `{"bias": "spatial", "num_patches": 256}` for the
                 linear probe. If None, the defaults of the probe type are used.
+            probe_seed: Seed for the random initialization of the probes. Setting a seed
+                is recommended for reproducibility. If None, a seed is chosen randomly
+                and reported in a warning. Every probe is initialized using the same
+                seed, so the initialization does not depend on which other layers or
+                hyperparameters are fitted.
         """
         if effective_batch_size is None:
             effective_batch_size = batch_size
@@ -169,6 +175,13 @@ class ProbeTrainer:
             raise ValueError(
                 "The onecycle schedule requires at least 2 warmup steps, or 0 to " +
                 "disable warmup"
+            )
+        if probe_seed is None:
+            probe_seed = int(torch.randint(2**32, (1,)).item())
+            LOGGER.warning(
+                "No probe_seed given, using the randomly chosen seed %d. Setting " +
+                "probe_seed is recommended for reproducibility.",
+                probe_seed,
             )
 
         self.train_dataset: Dataset = train_dataset
@@ -196,6 +209,7 @@ class ProbeTrainer:
         self.enable_throughput_monitor: bool = enable_throughput_monitor
         self.probe_types: dict[str, type[Probe]] = probe_types or dict()
         self.probe_kwargs: dict[str, Any] = probe_kwargs or dict()
+        self.probe_seed: int = probe_seed
 
         torch.backends.cudnn.benchmark = True
         torch.set_float32_matmul_precision("high")
@@ -504,14 +518,17 @@ class ProbeTrainer:
             for lr in self.lr:
                 for weight_decay in self.weight_decay:
                     metadata = {"lr": lr, "weight_decay": weight_decay, "step": 0}
-                    probe = build_probe(
-                        self.probe,
-                        layer,
-                        model.embed_dim,
-                        metadata=metadata,
-                        probe_types=self.probe_types,
-                        **self.probe_kwargs,
-                    ).to(model.device)
+                    with torch.random.fork_rng():
+                        torch.manual_seed(self.probe_seed)
+                        probe = build_probe(
+                            self.probe,
+                            layer,
+                            model.embed_dim,
+                            metadata=metadata,
+                            probe_types=self.probe_types,
+                            **self.probe_kwargs,
+                        )
+                    probe = probe.to(model.device)
                     probes.append(
                         _ProbeWithTrainingState(
                             probe,
