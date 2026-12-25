@@ -9,7 +9,7 @@ import torch
 
 from mlvbench.models import Features, TokenLayout
 from mlvbench.probes import Probe
-from mlvbench.trainer import ProbeTrainer
+from mlvbench.trainer import ProbeTrainer, _OnDeviceDataLoader
 
 
 def _build_trainer(**kwargs) -> ProbeTrainer:
@@ -234,16 +234,18 @@ def test_all_probes_have_same_initialization():
 def test_probe_seed_does_not_affect_global_rng():
     """Setting up probes leaves the global random state untouched."""
     state = torch.get_rng_state()
-    _setup_probes(probe_seed=0)
+    _setup_probes(probe_seed=0, data_seed=0)
     assert torch.equal(torch.get_rng_state(), state)
 
 
 def test_random_probe_seed_is_reported(caplog):
     """Without a seed, the warning allows reproducing the initialization."""
-    trainer = _build_trainer()
+    trainer = _build_trainer(data_seed=0)
     (record,) = caplog.records
     assert record.levelname == "WARNING"
-    assert str(trainer.probe_seed) in record.getMessage()
+    assert f"probe_seed given, using the randomly chosen seed {trainer.probe_seed}" in (
+        record.getMessage()
+    )
 
     model = SimpleNamespace(embed_dim=4, device=torch.device("cpu"))
     (actual,) = trainer._setup_probes(model, ["block.0"])
@@ -251,10 +253,21 @@ def test_random_probe_seed_is_reported(caplog):
     assert torch.equal(actual.probe.projection.weight, expected.projection.weight)
 
 
+def test_random_data_seed_is_reported(caplog):
+    """Without a seed, the warning allows reproducing the data stream."""
+    trainer = _build_trainer(probe_seed=0)
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert f"data_seed given, using the randomly chosen seed {trainer.data_seed}" in (
+        record.getMessage()
+    )
+
+
 @pytest.mark.parametrize("seed", [0, 1])
-def test_no_warning_with_probe_seed(caplog, seed):
+def test_no_warning_with_explicit_seeds(caplog, seed):
     """Explicit seeds are used as given."""
-    assert _build_trainer(probe_seed=seed).probe_seed == seed
+    trainer = _build_trainer(probe_seed=seed, data_seed=seed)
+    assert trainer.probe_seed == trainer.data_seed == seed
     assert not caplog.records
 
 
@@ -280,3 +293,95 @@ def test_dataloader_without_workers():
     """Data can be loaded in the main process."""
     dataloader = ProbeTrainer._build_dataloader(_ParentProcessDataset(), batch_size=1)
     assert len(list(dataloader)) == 2
+
+
+class _RandomDataset(torch.utils.data.Dataset):
+    """Return the index of each sample along with a random number."""
+
+    def __len__(self) -> int:
+        return 16
+
+    def __getitem__(self, index: int) -> dict:
+        return {"index": torch.tensor(index), "noise": torch.rand(())}
+
+
+def _load_epochs(seed, num_workers=0, epochs=3) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the indices and noise for each epoch, with shape `(epochs, samples)`."""
+    dataloader = ProbeTrainer._build_dataloader(
+        _RandomDataset(), batch_size=4, shuffle=True, num_workers=num_workers, seed=seed
+    )
+    batches = [batch for _ in range(epochs) for batch in dataloader]
+    return tuple(
+        torch.cat([batch[key] for batch in batches]).reshape(epochs, -1)
+        for key in ("index", "noise")
+    )
+
+
+def test_data_seed_determines_order():
+    """The order is reproducible given the seed, but differs between epochs."""
+    first, _ = _load_epochs(seed=0)
+    second, _ = _load_epochs(seed=0)
+    other, _ = _load_epochs(seed=1)
+    assert torch.equal(first, second)
+    assert not torch.equal(first, other)
+    assert not torch.equal(first[0], first[1])
+    assert torch.equal(first.sort(dim=1).values, torch.arange(16).expand(3, -1))
+
+
+def test_data_order_does_not_depend_on_num_workers():
+    """The number of workers can be changed without affecting the order."""
+    expected, _ = _load_epochs(seed=0)
+    actual, _ = _load_epochs(seed=0, num_workers=2)
+    assert torch.equal(actual, expected)
+
+
+def test_data_seed_determines_augmentations_in_workers():
+    """Random operations in the data loading workers are reproducible."""
+    _, first = _load_epochs(seed=0, num_workers=2)
+    _, second = _load_epochs(seed=0, num_workers=2)
+    _, other = _load_epochs(seed=1, num_workers=2)
+    assert torch.equal(first, second)
+    assert not torch.equal(first, other)
+
+
+def test_on_device_dataloader_uses_same_order():
+    """Precomputed datasets on the GPU are loaded in the same order."""
+    class _Dataset(SimpleNamespace):
+        def __len__(self) -> int:
+            return 16
+
+    dataset = _Dataset(
+        buffers={"index": torch.arange(16)},
+        feature_buffers={"index": "index"},
+        keys=[str(i) for i in range(16)],
+    )
+    dataloader = _OnDeviceDataLoader(
+        dataset,
+        device=torch.device("cpu"),
+        batch_size=4,
+        shuffle=True,
+        generator=torch.Generator().manual_seed(0),
+    )
+    batches = [batch["index"] for _ in range(3) for batch in dataloader]
+    expected, _ = _load_epochs(seed=0)
+    assert torch.equal(torch.cat(batches).reshape(3, -1), expected)
+
+
+def test_fit_uses_data_seed(monkeypatch):
+    """Only the training data loader is seeded, using the seed of the trainer."""
+    calls = []
+
+    def build_dataloader(*args, **kwargs):
+        calls.append(kwargs)
+        return []
+
+    trainer = _build_trainer(probe_seed=0, data_seed=3)
+    monkeypatch.setattr(trainer, "_build_dataloader", build_dataloader)
+    model = SimpleNamespace(
+        embed_dim=4, device=torch.device("cpu"), eval=lambda: None
+    )
+    trainer._fit_probes(model, ["block.0"])
+    assert [(call["shuffle"], call.get("seed")) for call in calls] == [
+        (True, 3),
+        (False, None),
+    ]
