@@ -83,6 +83,8 @@ class ProbeTrainer:
         enable_throughput_monitor: bool = True,
         probe_types: dict[str, type[Probe]] | None = None,
         probe_kwargs: dict[str, Any] | None = None,
+        probe_seed: int | None = None,
+        data_seed: int | None = None,
     ):
         """Initialize the trainer.
 
@@ -147,6 +149,17 @@ class ProbeTrainer:
             probe_kwargs: Additional keyword arguments passed to the constructor of
                 every probe, e.g. `{"bias": "spatial", "num_patches": 256}` for the
                 linear probe. If None, the defaults of the probe type are used.
+            probe_seed: Seed for the random initialization of the probes. Setting a seed
+                is recommended for reproducibility. If None, a seed is chosen randomly
+                and reported in a warning. Every probe is initialized using the same
+                seed, so the initialization does not depend on which other layers or
+                hyperparameters are fitted.
+            data_seed: Seed for the training data stream, i.e. the order of the samples
+                and the random state of the data loading workers. Setting a seed is
+                recommended for reproducibility. If None, a seed is chosen randomly and
+                reported in a warning. Note that random augmentations in the dataset are
+                only covered if `num_workers > 0`; otherwise they use the global random
+                state.
         """
         if effective_batch_size is None:
             effective_batch_size = batch_size
@@ -169,6 +182,20 @@ class ProbeTrainer:
             raise ValueError(
                 "The onecycle schedule requires at least 2 warmup steps, or 0 to " +
                 "disable warmup"
+            )
+        if probe_seed is None:
+            probe_seed = int(torch.randint(2**32, (1,)).item())
+            LOGGER.warning(
+                "No probe_seed given, using the randomly chosen seed %d. Setting " +
+                "probe_seed is recommended for reproducibility.",
+                probe_seed,
+            )
+        if data_seed is None:
+            data_seed = int(torch.randint(2**32, (1,)).item())
+            LOGGER.warning(
+                "No data_seed given, using the randomly chosen seed %d. Setting " +
+                "data_seed is recommended for reproducibility.",
+                data_seed,
             )
 
         self.train_dataset: Dataset = train_dataset
@@ -196,6 +223,8 @@ class ProbeTrainer:
         self.enable_throughput_monitor: bool = enable_throughput_monitor
         self.probe_types: dict[str, type[Probe]] = probe_types or dict()
         self.probe_kwargs: dict[str, Any] = probe_kwargs or dict()
+        self.probe_seed: int = probe_seed
+        self.data_seed: int = data_seed
 
         torch.backends.cudnn.benchmark = True
         torch.set_float32_matmul_precision("high")
@@ -257,6 +286,7 @@ class ProbeTrainer:
             repeat=True,
             num_workers=self.num_workers,
             device=device,
+            seed=self.data_seed,
         )
         val_loader = self._build_dataloader(
             self.val_dataset,
@@ -504,14 +534,17 @@ class ProbeTrainer:
             for lr in self.lr:
                 for weight_decay in self.weight_decay:
                     metadata = {"lr": lr, "weight_decay": weight_decay, "step": 0}
-                    probe = build_probe(
-                        self.probe,
-                        layer,
-                        model.embed_dim,
-                        metadata=metadata,
-                        probe_types=self.probe_types,
-                        **self.probe_kwargs,
-                    ).to(model.device)
+                    with torch.random.fork_rng():
+                        torch.manual_seed(self.probe_seed)
+                        probe = build_probe(
+                            self.probe,
+                            layer,
+                            model.embed_dim,
+                            metadata=metadata,
+                            probe_types=self.probe_types,
+                            **self.probe_kwargs,
+                        )
+                    probe = probe.to(model.device)
                     probes.append(
                         _ProbeWithTrainingState(
                             probe,
@@ -538,8 +571,12 @@ class ProbeTrainer:
         repeat: bool = False,
         num_workers: int = 0,
         device: str | torch.device = "cpu",
+        seed: int | None = None,
     ) -> Iterable[dict]:
-        """Build a data loader for the given dataset."""
+        """Build a data loader for the given dataset.
+
+        If `seed` is None, shuffling and worker seeds depend on the global RNG.
+        """
         if isinstance(device, str):
             device = torch.device(device)
 
@@ -549,13 +586,26 @@ class ProbeTrainer:
             and device.type == "cuda"
         ):
             dataloader = _OnDeviceDataLoader(
-                dataset, batch_size=batch_size, shuffle=shuffle, device=device
-            )
-        else:
-            dataloader = DataLoader(
                 dataset,
                 batch_size=batch_size,
                 shuffle=shuffle,
+                device=device,
+                generator=_build_generator(seed),
+            )
+        else:
+            # The data loader also draws the worker seeds from its generator, and how
+            # often depends on the number of workers. Use a separate generator for the
+            # sampler so that this does not affect the order of the samples.
+            sampler = None
+            if shuffle:
+                sampler = torch.utils.data.RandomSampler(
+                    dataset, generator=_build_generator(seed)
+                )
+            dataloader = DataLoader(
+                dataset,
+                batch_size=batch_size,
+                sampler=sampler,
+                generator=_build_generator(seed),
                 num_workers=num_workers,
                 persistent_workers=num_workers > 0,
                 # With "forkserver" (the default on Linux since Python 3.14), workers
@@ -568,6 +618,11 @@ class ProbeTrainer:
             return _repeat(dataloader)
         else:
             return dataloader
+
+
+def _build_generator(seed: int | None) -> torch.Generator | None:
+    """Build a generator with the given seed, or return None to use the global RNG."""
+    return None if seed is None else torch.Generator().manual_seed(seed)
 
 
 class _ToDevice:
@@ -621,6 +676,7 @@ class _OnDeviceDataLoader:
         batch_size: int = 1,
         shuffle: bool = False,
         drop_last: bool = False,
+        generator: torch.Generator | None = None,
     ):
         """Initialize the data loader."""
         self.dataset = dataset
@@ -631,7 +687,7 @@ class _OnDeviceDataLoader:
         }
 
         if shuffle:
-            self.sampler = torch.utils.data.RandomSampler(dataset)
+            self.sampler = torch.utils.data.RandomSampler(dataset, generator=generator)
         else:
             self.sampler = torch.utils.data.SequentialSampler(dataset)
 
