@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,9 @@ DOWNLOADS_PATH = Path(
 def download(url: str) -> Path:
     """Download the file from the given URL.
 
-    If the file was already download earlier, the cached file will be returned.
+    If the file was already downloaded earlier, the cached file will be returned. This
+    function can be safely called for the same URL by multiple jobs in parallel. Only
+    the first download to finish will be kept.
 
     Parameters:
         url: The URL to download.
@@ -41,41 +44,81 @@ def download(url: str) -> Path:
 
     LOGGER.info(f"Downloading {url} to {output_path} ...")
 
+    if _is_complete(output_path):
+        LOGGER.info("Using cached download")
+        return _use_cached_download(output_path)
+
     if output_path.exists():
-        metadata = _read_metadata(output_path)
+        # Downloads are only moved to the output path once completed, so this is a
+        # leftover from an earlier version that downloaded to the output path directly.
+        LOGGER.info("Removing incomplete download")
+        _remove_incomplete_download(output_path)
 
-        if "completed_at" not in metadata:
-            LOGGER.info("Removing incomplete download")
-            shutil.rmtree(output_path)
+    tmp_path = _get_tmp_path(output_path)
+    tmp_path.mkdir(parents=True)
 
+    try:
+        metadata: dict[str, str | int] = {
+            "url": url,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        _write_metadata(tmp_path, metadata)
+
+        if url.startswith("https://drive.google.com/uc?id="):
+            subprocess.run(["gdown", url], cwd=tmp_path, check=True)
         else:
-            LOGGER.info("Using cached download")
-            metadata["last_used_at"] = datetime.now(UTC).isoformat()
-            _write_metadata(output_path, metadata)
-            return _get_output_file(output_path)
+            subprocess.run(["curl", "-fLO", url], cwd=tmp_path, check=True)
 
-    output_path.mkdir(parents=True, exist_ok=True)
+        output_file = _get_output_file(tmp_path)
 
-    metadata = {
-        "url": url,
-        "created_at": datetime.now(UTC).isoformat(),
-    }
+        completed_at = datetime.now(UTC).isoformat()
+        metadata["completed_at"] = completed_at
+        metadata["last_used_at"] = completed_at
+        metadata["size"] = output_file.stat().st_size
+        _write_metadata(tmp_path, metadata)
+
+        try:
+            tmp_path.rename(output_path)
+        except OSError:
+            if not _is_complete(output_path):
+                raise
+            LOGGER.info("Download was completed by a different job, using that instead")
+            return _use_cached_download(output_path)
+
+        return output_path / output_file.name
+
+    finally:
+        # No-op if the download has been moved to the output path.
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+def _is_complete(output_path: Path) -> bool:
+    """Return whether the given path contains a completed download."""
+    return "completed_at" in _read_metadata(output_path)
+
+
+def _use_cached_download(output_path: Path) -> Path:
+    """Update the last used timestamp and return the path to the file."""
+    metadata = _read_metadata(output_path)
+    metadata["last_used_at"] = datetime.now(UTC).isoformat()
     _write_metadata(output_path, metadata)
+    return _get_output_file(output_path)
 
-    if url.startswith("https://drive.google.com/uc?id="):
-        subprocess.run(["gdown", url], cwd=output_path, check=True)
-    else:
-        subprocess.run(["curl", "-fLO", url], cwd=output_path, check=True)
 
-    output_file = _get_output_file(output_path)
+def _remove_incomplete_download(output_path: Path) -> None:
+    """Remove an incomplete download from the output path."""
+    # Move the directory first, so that the output path is freed atomically.
+    tmp_path = _get_tmp_path(output_path)
+    try:
+        output_path.rename(tmp_path)
+    except FileNotFoundError:
+        return  # Already removed by a different job.
+    shutil.rmtree(tmp_path)
 
-    completed_at = datetime.now(UTC).isoformat()
-    metadata["completed_at"] = completed_at
-    metadata["last_used_at"] = completed_at
-    metadata["size"] = output_file.stat().st_size
-    _write_metadata(output_path, metadata)
 
-    return output_file
+def _get_tmp_path(path: Path) -> Path:
+    """Return a unique temporary path next to the given path."""
+    return path.parent / f"{path.name}_tmp_{uuid.uuid4().hex[:8]}"
 
 
 def _read_metadata(output_path: Path) -> dict[str, Any]:
@@ -94,9 +137,17 @@ def _read_metadata(output_path: Path) -> dict[str, Any]:
 
 
 def _write_metadata(output_path: Path, metadata: dict[str, Any]) -> None:
-    """Write the metadata of a download."""
-    with open(output_path / "metadata.yaml", "w") as metadata_file:
-        json.dump(metadata, metadata_file, indent=2)
+    """Atomically write the metadata of a download."""
+    # Other jobs may read the metadata at any time and must not see a partial file. The
+    # temporary file is placed outside of the output path, since any additional file in
+    # there could be mistaken for the downloaded file.
+    tmp_path = _get_tmp_path(output_path)
+    try:
+        with open(tmp_path, "w") as metadata_file:
+            json.dump(metadata, metadata_file, indent=2)
+        tmp_path.replace(output_path / "metadata.yaml")
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _get_cache_key(url: str) -> str:
